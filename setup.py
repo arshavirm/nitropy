@@ -11,7 +11,7 @@ if version_match is None:
 version = version_match.group(1)
 
 setup(
-    name="nitro",
+    name="nitro-python",
     version=version,
     description="Compiler for the Nitro programming language",
     author="Arshavir Mirzakhani",
