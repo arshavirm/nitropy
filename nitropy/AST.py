@@ -1,0 +1,97 @@
+from dataclasses import dataclass
+
+from .Token import TOKEN_TYPE
+
+
+@dataclass(frozen=True)
+class NumberLiteral:
+    """A numeric literal, retaining its original spelling and token kind."""
+
+    value: str
+    token_type: TOKEN_TYPE
+
+
+@dataclass(frozen=True)
+class TextLiteral:
+    """A quoted character or string literal, retaining its source spelling."""
+
+    value: str
+    token_type: TOKEN_TYPE
+
+
+@dataclass(frozen=True)
+class BooleanLiteral:
+    value: bool
+
+
+@dataclass(frozen=True)
+class NullLiteral:
+    pass
+
+
+@dataclass(frozen=True)
+class Identifier:
+    name: str
+
+
+@dataclass(frozen=True)
+class AddressOf:
+    operand: "Expression"
+
+
+@dataclass(frozen=True)
+class Cast:
+    target: "TypeSpec"
+    operand: "Expression"
+
+
+@dataclass(frozen=True)
+class ArrayLiteral:
+    elements: tuple["Expression", ...]
+
+
+@dataclass(frozen=True)
+class UnaryOperation:
+    operator: TOKEN_TYPE
+    operand: "Expression"
+
+
+@dataclass(frozen=True)
+class BinaryOperation:
+    left: "Expression"
+    operator: TOKEN_TYPE
+    right: "Expression"
+
+
+Expression = (NumberLiteral | TextLiteral | BooleanLiteral | NullLiteral |
+              Identifier | AddressOf | Cast | ArrayLiteral | UnaryOperation | BinaryOperation)
+
+
+@dataclass(frozen=True)
+class TypeSpec:
+    name: str
+    pointer_depth: int = 0
+    array_size: int | None = None
+    is_array: bool = False
+    is_const: bool = False
+    is_volatile: bool = False
+    alignment: int | None = None
+
+
+@dataclass(frozen=True)
+class VariableDeclaration:
+    type_spec: TypeSpec
+    name: str
+    initializer: Expression | None
+
+
+@dataclass(frozen=True)
+class EntryPoint:
+    name: str
+    declarations: tuple[VariableDeclaration, ...]
+
+
+@dataclass(frozen=True)
+class Program:
+    declarations: tuple[VariableDeclaration, ...]
+    entries: tuple[EntryPoint, ...] = ()
