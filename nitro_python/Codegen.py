@@ -1,14 +1,18 @@
 import ast as python_ast
 import ctypes
+import re
+from dataclasses import dataclass
+from pathlib import Path
 
 import llvmlite.binding as llvm
 from llvmlite import ir
 from llvmlite.ir import instructions
 
 from .AST import (
-    AddressOf, ArrayLiteral, BinaryOperation, BooleanLiteral, Cast, EntryPoint,
-    Expression, Identifier, NullLiteral, NumberLiteral, Program, TextLiteral, TypeSpec,
-    UnaryOperation, VariableDeclaration,
+    AddressOf, ArrayLiteral, BinaryOperation, Block, BooleanLiteral, Cast, EntryPoint,
+    Expression, Identifier, IfStatement, ImportDeclaration, MemberAccess,
+    ModuleDeclaration, NullLiteral, NumberLiteral, Program, Statement, TextLiteral,
+    TypeSpec, UnaryOperation, VariableDeclaration,
 )
 from .Lexer import Lexer
 from .Parser import Parser
@@ -25,10 +29,26 @@ _BASES = {
     TOKEN_TYPE.OCTAL: 8,
     TOKEN_TYPE.HEXADECIMAL: 16,
 }
+_MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 class CodegenError(Exception):
     """Raised when an AST node cannot be lowered to LLVM IR."""
+
+
+@dataclass(frozen=True)
+class _GlobalSymbol:
+    path: tuple[str, ...]
+    declaration: VariableDeclaration
+    spec: TypeSpec
+    pointer: ir.GlobalVariable
+    value_type: ir.Type
+
+
+@dataclass(frozen=True)
+class _ModuleInfo:
+    path: tuple[str, ...]
+    exported: bool
 
 
 class _VolatileLoad(instructions.LoadInstr):
@@ -57,11 +77,13 @@ class CodeGenerator:
         self.module = ir.Module(name=module_name)
         self.builder: ir.IRBuilder | None = None
         self.variables: dict[str, tuple[ir.Value, ir.Type, bool, TypeSpec]] = {}
+        self._scopes: list[set[str]] = []
         self._string_index = 0
 
     def generate(self, node: Expression | Program, entry_name: str | None = None) -> ir.Module:
         if isinstance(node, Program):
-            return self._generate_program(node, entry_name)
+            source_module_name = Path(self.module.name).stem
+            return self.generate_sources({source_module_name: node}, entry_name)
 
         result_info = self._infer_expression_type(node)
         if result_info is not None:
@@ -86,22 +108,362 @@ class CodeGenerator:
                 raise CodegenError(f"entry {entry_name!r} does not exist; available entries: {available}")
             if len(matches) != 1:
                 raise CodegenError(f"entry {entry_name!r} is declared more than once")
-            declarations = matches[0].declarations
+            statements = matches[0].statements
             function_name = entry_name
         else:
-            declarations = program.declarations
+            statements = program.statements if program.statements is not None else program.declarations
             function_name = "nitro_main"
 
         function = ir.Function(self.module, ir.FunctionType(ir.VoidType(), ()), name=function_name)
         self.builder = ir.IRBuilder(function.append_basic_block(name="entry"))
-        for declaration in declarations:
-            self._emit_declaration(declaration)
+        self._emit_statements(statements)
         self.builder.ret_void()
         return self.module
 
+    def generate_sources(self, programs: dict[str, Program],
+                         entry_name: str | None = None,
+                         library_mode: bool = False) -> ir.Module:
+        """Compile a dependency set of file modules into one LLVM module."""
+        self._source_programs = programs
+        self._global_symbols: dict[tuple[str, ...], _GlobalSymbol] = {}
+        self._module_infos: dict[tuple[str, ...], _ModuleInfo] = {}
+        self._module_imports: dict[tuple[str, ...], list[ImportDeclaration]] = {}
+        self._static_globals: set[tuple[str, ...]] = set()
+
+        for name, program in programs.items():
+            if _MODULE_NAME.fullmatch(name) is None:
+                raise CodegenError(f"invalid module name: {name!r}")
+            root = (name,)
+            self._module_infos[root] = _ModuleInfo(root, True)
+            self._register_module_contents(root, program.statements or program.declarations)
+
+        for path, symbol in self._global_symbols.items():
+            spec = symbol.spec
+            value = self._constant_initializer(symbol.declaration.initializer,
+                                               symbol.value_type, spec)
+            if value is not None:
+                symbol.pointer.initializer = value
+                self._static_globals.add(path)
+            elif spec.is_const:
+                raise CodegenError(
+                    f"const module variable {'.'.join(path)!r} needs a constant initializer"
+                )
+
+        entries = [(module_name, entry)
+                   for module_name, program in programs.items()
+                   for entry in program.entries]
+        selected: tuple[str, EntryPoint] | None = None
+        if library_mode:
+            selected = None
+        elif entry_name is not None:
+            matches = [(module_name, entry) for module_name, entry in entries
+                       if entry.name == entry_name]
+            if not matches:
+                available = ", ".join(entry.name for _, entry in entries) or "none"
+                raise CodegenError(f"entry {entry_name!r} does not exist; available entries: {available}")
+            if len(matches) != 1:
+                raise CodegenError(f"entry {entry_name!r} is declared more than once")
+            selected = matches[0]
+        elif entries:
+            if len(entries) > 1:
+                available = ", ".join(entry.name for _, entry in entries)
+                raise CodegenError(f"an entry name is required; available entries: {available}")
+            raise CodegenError("an entry name is required when compiling a program with entries")
+
+        function_name = (selected[1].name if selected else
+                         "__nitro_init" if library_mode else "nitro_main")
+        function = ir.Function(self.module, ir.FunctionType(ir.VoidType(), ()), name=function_name)
+        if library_mode:
+            function.linkage = "internal"
+        self.builder = ir.IRBuilder(function.append_basic_block(name="entry"))
+
+        for module_name, program in programs.items():
+            root = (module_name,)
+            self.variables = self._visible_variables(root)
+            self._emit_module_initializers(root, program.statements or program.declarations)
+
+        for module_name, program in programs.items():
+            root = (module_name,)
+            self.variables = self._visible_variables(root)
+            self._emit_runtime_statements(root, program.statements or program.declarations)
+
+        if selected is not None:
+            module_name, entry = selected
+            self.variables = self._visible_variables((module_name,))
+            self._emit_statements(entry.statements)
+
+        self.builder.ret_void()
+        return self.module
+
+    def _register_module_contents(self, module_path: tuple[str, ...],
+                                  statements: tuple[Statement, ...]) -> None:
+        self._module_imports.setdefault(module_path, [])
+        for statement in statements:
+            if isinstance(statement, ImportDeclaration):
+                self._module_imports[module_path].append(statement)
+            elif isinstance(statement, VariableDeclaration):
+                symbol_path = (*module_path, statement.name)
+                if symbol_path in self._global_symbols:
+                    raise CodegenError(f"duplicate module symbol: {'.'.join(symbol_path)}")
+                spec = self._effective_global_spec(statement)
+                if spec.is_const and statement.initializer is None:
+                    raise CodegenError(f"const variable {statement.name!r} needs an initializer")
+                value_type = self._value_type(spec)
+                mangled_name = "__nitro_" + "_".join(
+                    f"{len(part)}{part}" for part in symbol_path
+                )
+                pointer = ir.GlobalVariable(self.module, value_type, name=mangled_name)
+                pointer.linkage = "linkonce_odr" if statement.exported else "internal"
+                pointer.global_constant = spec.is_const
+                if spec.alignment is not None:
+                    pointer.align = spec.alignment
+                pointer.initializer = ir.Constant(value_type, None)
+                self._global_symbols[symbol_path] = _GlobalSymbol(
+                    symbol_path, statement, spec, pointer, value_type
+                )
+            elif isinstance(statement, ModuleDeclaration):
+                child_path = (*module_path, statement.name)
+                if child_path in self._module_infos:
+                    raise CodegenError(f"duplicate module: {'.'.join(child_path)}")
+                self._module_infos[child_path] = _ModuleInfo(child_path, statement.exported)
+                self._register_module_contents(child_path, statement.statements)
+
+    def _effective_global_spec(self, declaration: VariableDeclaration) -> TypeSpec:
+        spec = declaration.type_spec
+        if not spec.is_array or spec.array_size is not None:
+            return spec
+        initializer = declaration.initializer
+        if isinstance(initializer, ArrayLiteral):
+            size = len(initializer.elements)
+        elif isinstance(initializer, TextLiteral) and initializer.token_type == TOKEN_TYPE.STRING:
+            size = len(self._decode_text(initializer).encode("utf-8"))
+        else:
+            raise CodegenError("an unsized array needs a string or array initializer")
+        if size <= 0:
+            raise CodegenError("an array length must be positive")
+        return TypeSpec(spec.name, spec.pointer_depth, size, spec.is_array,
+                        spec.is_const, spec.is_volatile, spec.alignment)
+
+    def _is_exported_to_other_file(self, path: tuple[str, ...]) -> bool:
+        if len(path) < 2 or not self._global_symbols[path].declaration.exported:
+            return False
+        for length in range(2, len(path)):
+            module = self._module_infos.get(path[:length])
+            if module is None or not module.exported:
+                return False
+        return True
+
+    def _visible_variables(self, context: tuple[str, ...]) -> dict[str, tuple[ir.Value, ir.Type, bool, TypeSpec]]:
+        visible: dict[str, tuple[ir.Value, ir.Type, bool, TypeSpec]] = {}
+        root = context[0]
+
+        def bind(name: str, symbol: _GlobalSymbol) -> None:
+            value = (symbol.pointer, symbol.value_type,
+                     symbol.spec.is_volatile, symbol.spec)
+            existing = visible.get(name)
+            if existing is not None and existing[0] is not symbol.pointer:
+                raise CodegenError(f"ambiguous imported or module member: {name}")
+            visible[name] = value
+
+        for path, symbol in self._global_symbols.items():
+            if path[0] != root:
+                continue
+            owner = path[:-1]
+            if owner == context or (len(owner) < len(context) and context[:len(owner)] == owner):
+                bind(path[-1], symbol)
+            elif owner[:len(context)] == context:
+                bind(".".join(path[len(context):]), symbol)
+
+        ancestors = [context[:depth] for depth in range(1, len(context) + 1)]
+        for scope in ancestors:
+            for import_declaration in self._module_imports.get(scope, ()):
+                imported_root = import_declaration.path[0]
+                target_prefix = (imported_root,)
+                if imported_root not in self._source_programs:
+                    raise CodegenError(f"imported module {imported_root!r} was not loaded")
+                if len(import_declaration.path) == 1:
+                    for path, symbol in self._global_symbols.items():
+                        if path[0] == imported_root and self._is_exported_to_other_file(path):
+                            alias = imported_root + "." + ".".join(path[1:])
+                            bind(alias, symbol)
+                    continue
+
+                target_prefix = (*target_prefix, *import_declaration.path[1:])
+                target_symbol = self._global_symbols.get(target_prefix)
+                if target_symbol is not None:
+                    if not self._is_exported_to_other_file(target_prefix):
+                        raise CodegenError(
+                            f"cannot import private symbol {'.'.join(target_prefix)}"
+                        )
+                    bind(import_declaration.path[-1], target_symbol)
+                    continue
+
+                target_module = self._module_infos.get(target_prefix)
+                if target_module is None or not all(
+                    self._module_infos.get(target_prefix[:depth], _ModuleInfo((), False)).exported
+                    for depth in range(2, len(target_prefix) + 1)
+                ):
+                    raise CodegenError(f"imported member {'.'.join(target_prefix)!r} does not exist or is private")
+                for path, symbol in self._global_symbols.items():
+                    if path[:len(target_prefix)] == target_prefix and self._is_exported_to_other_file(path):
+                        alias = target_prefix[-1] + "." + ".".join(path[len(target_prefix):])
+                        bind(alias, symbol)
+
+        return visible
+
+    def _emit_module_initializers(self, module_path: tuple[str, ...],
+                                  statements: tuple[Statement, ...]) -> None:
+        self.variables = self._visible_variables(module_path)
+        for statement in statements:
+            if isinstance(statement, VariableDeclaration):
+                symbol_path = (*module_path, statement.name)
+                symbol = self._global_symbols[symbol_path]
+                if statement.initializer is None or symbol_path in self._static_globals:
+                    continue
+                spec = symbol.spec
+                if spec.is_array:
+                    self._initialize_array(symbol.pointer, symbol.value_type, spec,
+                                           statement.initializer)
+                    continue
+                value = self._emit_for_type(
+                    statement.initializer, symbol.value_type,
+                    unsigned=spec.name.startswith("u") or spec.name in {"usize", "bool"},
+                    expected_name=spec.name,
+                )
+                if spec.is_volatile:
+                    self.builder._insert(_VolatileStore(
+                        self.builder.block, value, symbol.pointer, spec.alignment
+                    ))
+                else:
+                    self.builder.store(value, symbol.pointer, align=spec.alignment)
+            elif isinstance(statement, ModuleDeclaration):
+                self._emit_module_initializers((*module_path, statement.name), statement.statements)
+                self.variables = self._visible_variables(module_path)
+
+    def _emit_runtime_statements(self, module_path: tuple[str, ...],
+                                 statements: tuple[Statement, ...]) -> None:
+        self.variables = self._visible_variables(module_path)
+        for statement in statements:
+            if isinstance(statement, IfStatement):
+                self._emit_if(statement)
+            elif isinstance(statement, ModuleDeclaration):
+                self._emit_runtime_statements((*module_path, statement.name), statement.statements)
+                self.variables = self._visible_variables(module_path)
+            elif isinstance(statement, (ImportDeclaration, VariableDeclaration)):
+                continue
+
+    def _constant_initializer(self, expression: Expression | None, value_type: ir.Type,
+                              spec: TypeSpec) -> ir.Constant | None:
+        if expression is None:
+            return ir.Constant(value_type, None)
+        if isinstance(expression, NumberLiteral):
+            if isinstance(value_type, (ir.FloatType, ir.DoubleType)):
+                if expression.token_type == TOKEN_TYPE.FLOAT:
+                    return ir.Constant(value_type, float(expression.value))
+                return None
+            integer = self._integer_literal_value(expression)
+            if integer is not None and isinstance(value_type, ir.IntType):
+                if spec.name == "bool":
+                    return None
+                return self._integer_constant(
+                    integer, value_type,
+                    spec.name.startswith("u") or spec.name == "usize", expression.value
+                )
+        if isinstance(expression, UnaryOperation) and isinstance(expression.operand, NumberLiteral):
+            integer = self._integer_literal_value(expression.operand)
+            if integer is not None and isinstance(value_type, ir.IntType):
+                if expression.operator == TOKEN_TYPE.MINUS:
+                    integer = -integer
+                elif expression.operator != TOKEN_TYPE.PLUS:
+                    return None
+                return self._integer_constant(
+                    integer, value_type,
+                    spec.name.startswith("u") or spec.name == "usize", str(integer)
+                )
+            if (expression.operator in {TOKEN_TYPE.PLUS, TOKEN_TYPE.MINUS}
+                    and expression.operand.token_type == TOKEN_TYPE.FLOAT):
+                if isinstance(value_type, (ir.FloatType, ir.DoubleType)):
+                    value = float(expression.operand.value)
+                    return ir.Constant(value_type, -value if expression.operator == TOKEN_TYPE.MINUS else value)
+        if isinstance(expression, BooleanLiteral) and spec.name == "bool":
+            return ir.Constant(value_type, int(expression.value))
+        if isinstance(expression, NullLiteral) and isinstance(value_type, ir.PointerType):
+            return ir.Constant(value_type, None)
+        if isinstance(expression, TextLiteral) and expression.token_type == TOKEN_TYPE.CHARACTER:
+            raw = self._decode_text(expression).encode("utf-8")
+            if len(raw) == 1 and isinstance(value_type, ir.IntType):
+                return ir.Constant(value_type, raw[0])
+        if isinstance(expression, TextLiteral) and expression.token_type == TOKEN_TYPE.STRING:
+            if isinstance(value_type, ir.ArrayType) and isinstance(value_type.element, ir.IntType):
+                raw = self._decode_text(expression).encode("utf-8")
+                if len(raw) != value_type.count:
+                    raise CodegenError("string length does not match the array length")
+                return ir.Constant(value_type, [ir.Constant(value_type.element, byte)
+                                                for byte in raw])
+        if isinstance(expression, ArrayLiteral) and isinstance(value_type, ir.ArrayType):
+            if len(expression.elements) != value_type.count:
+                raise CodegenError("array initializer has the wrong number of elements")
+            values = [self._constant_initializer(item, value_type.element, spec)
+                      for item in expression.elements]
+            if all(value is not None for value in values):
+                return ir.Constant(value_type, values)
+        return None
+
+    def _emit_statements(self, statements: tuple[Statement, ...]) -> None:
+        self._scopes.append(set())
+        try:
+            for statement in statements:
+                if isinstance(statement, VariableDeclaration):
+                    if statement.exported:
+                        raise CodegenError("export is only valid for module-level declarations")
+                    self._emit_declaration(statement)
+                elif isinstance(statement, IfStatement):
+                    self._emit_if(statement)
+                else:
+                    raise CodegenError(f"unsupported statement: {type(statement).__name__}")
+        finally:
+            self._scopes.pop()
+
+    def _emit_block(self, block: Block) -> None:
+        previous_variables = self.variables.copy()
+        try:
+            self._emit_statements(block.statements)
+        finally:
+            self.variables = previous_variables
+
+    def _emit_if(self, statement: IfStatement) -> None:
+        function = self.builder.function
+        merge_block = function.append_basic_block("if.end")
+        condition_block = self.builder.block
+
+        for index, (condition, body) in enumerate(statement.branches):
+            self.builder.position_at_end(condition_block)
+            info = self._infer_expression_type(condition)
+            if info is None or info[0] != ir.IntType(1) or info[1] != "bool":
+                raise CodegenError("if conditions must evaluate to bool")
+            condition_value, _ = self._emit_expression(condition)
+            body_block = function.append_basic_block("if.then")
+            has_following = index + 1 < len(statement.branches) or statement.else_block is not None
+            next_block = function.append_basic_block("if.next") if has_following else merge_block
+            self.builder.cbranch(condition_value, body_block, next_block)
+
+            self.builder.position_at_end(body_block)
+            self._emit_block(body)
+            self.builder.branch(merge_block)
+            condition_block = next_block
+
+        if statement.else_block is not None:
+            self.builder.position_at_end(condition_block)
+            self._emit_block(statement.else_block)
+            self.builder.branch(merge_block)
+
+        self.builder.position_at_end(merge_block)
+
     def _emit_declaration(self, declaration: VariableDeclaration) -> None:
         spec = declaration.type_spec
-        if declaration.name in self.variables:
+        if not self._scopes:
+            self._scopes.append(set())
+        if declaration.name in self._scopes[-1]:
             raise CodegenError(f"duplicate variable: {declaration.name}")
         if spec.name == "void" and spec.pointer_depth == 0:
             raise CodegenError("a variable cannot have type void")
@@ -125,6 +487,7 @@ class CodeGenerator:
         if spec.alignment is not None:
             slot.align = spec.alignment
         self.variables[declaration.name] = (slot, value_type, spec.is_volatile, spec)
+        self._scopes[-1].add(declaration.name)
 
         initializer = declaration.initializer
         if initializer is None:
@@ -208,6 +571,15 @@ class CodeGenerator:
         return f"{spec.name}{'*' * spec.pointer_depth}"
 
     @staticmethod
+    def _expression_name(expression: Expression) -> str | None:
+        if isinstance(expression, Identifier):
+            return expression.name
+        if isinstance(expression, MemberAccess):
+            parent = CodeGenerator._expression_name(expression.value)
+            return f"{parent}.{expression.member}" if parent is not None else None
+        return None
+
+    @staticmethod
     def _type_size(value_type: ir.Type) -> int:
         if isinstance(value_type, ir.IntType):
             return max(1, (value_type.width + 7) // 8)
@@ -228,12 +600,13 @@ class CodeGenerator:
         # Arrays are memory objects, so reinterpret their address then load the
         # destination aggregate. LLVM does not permit aggregate-to-aggregate bitcast.
         if isinstance(destination_type, ir.ArrayType):
-            if not isinstance(cast.operand, Identifier):
+            if not isinstance(cast.operand, (Identifier, MemberAccess)):
                 raise CodegenError("an array cast requires an array variable")
+            source_name = self._expression_name(cast.operand)
             try:
-                slot, source_type, _, source_spec = self.variables[cast.operand.name]
+                slot, source_type, _, source_spec = self.variables[source_name]
             except KeyError as error:
-                raise CodegenError(f"unknown variable: {cast.operand.name}") from error
+                raise CodegenError(f"unknown variable: {source_name}") from error
             if not isinstance(source_type, ir.ArrayType):
                 raise CodegenError("an array cast requires an array source")
             if self._type_size(source_type) != self._type_size(destination_type):
@@ -428,17 +801,19 @@ class CodeGenerator:
             return ir.IntType(1), "bool"
         if isinstance(expression, NullLiteral):
             return ir.IntType(8).as_pointer(), None
-        if isinstance(expression, Identifier):
+        if isinstance(expression, (Identifier, MemberAccess)):
+            name = self._expression_name(expression)
             try:
-                _, value_type, _, spec = self.variables[expression.name]
+                _, value_type, _, spec = self.variables[name]
             except KeyError as error:
-                raise CodegenError(f"unknown variable: {expression.name}") from error
+                raise CodegenError(f"unknown variable or module member: {name}") from error
             return value_type, self._type_name(spec)
-        if isinstance(expression, AddressOf) and isinstance(expression.operand, Identifier):
+        if isinstance(expression, AddressOf) and isinstance(expression.operand, (Identifier, MemberAccess)):
+            name = self._expression_name(expression.operand)
             try:
-                _, value_type, _, spec = self.variables[expression.operand.name]
+                _, value_type, _, spec = self.variables[name]
             except KeyError as error:
-                raise CodegenError(f"unknown variable: {expression.operand.name}") from error
+                raise CodegenError(f"unknown variable or module member: {name}") from error
             return value_type.as_pointer(), f"{self._type_name(spec)}*"
         if (isinstance(expression, AddressOf) and isinstance(expression.operand, UnaryOperation)
                 and expression.operand.operator == TOKEN_TYPE.ASTERISK):
@@ -605,11 +980,12 @@ class CodeGenerator:
             if expected_type is not None and value.type != expected_type:
                 raise CodegenError(f"cast type {value.type} does not match expected type {expected_type}")
             return value, is_float
-        if isinstance(expression, Identifier):
+        if isinstance(expression, (Identifier, MemberAccess)):
+            name = self._expression_name(expression)
             try:
-                slot, value_type, is_volatile, spec = self.variables[expression.name]
+                slot, value_type, is_volatile, spec = self.variables[name]
             except KeyError as error:
-                raise CodegenError(f"unknown variable: {expression.name}") from error
+                raise CodegenError(f"unknown variable or module member: {name}") from error
             if isinstance(value_type, ir.ArrayType):
                 raise CodegenError("array values can only be used in array casts or initializers")
             if expected_type is not None:
@@ -627,12 +1003,13 @@ class CodeGenerator:
                     and expression.operand.operator == TOKEN_TYPE.ASTERISK):
                 pointer, _ = self._emit_expression(expression.operand.operand)
                 return (self._coerce(pointer, expected_type, expected_name=expected_name), False) if expected_type else (pointer, False)
-            if not isinstance(expression.operand, Identifier):
+            if not isinstance(expression.operand, (Identifier, MemberAccess)):
                 raise CodegenError("address-of requires a variable or dereferenced pointer")
+            name = self._expression_name(expression.operand)
             try:
-                slot, _, _, _ = self.variables[expression.operand.name]
+                slot, _, _, _ = self.variables[name]
             except KeyError as error:
-                raise CodegenError(f"unknown variable: {expression.operand.name}") from error
+                raise CodegenError(f"unknown variable or module member: {name}") from error
             return (self._coerce(slot, expected_type, expected_name=expected_name), False) if expected_type else (slot, False)
         if isinstance(expression, UnaryOperation):
             if expression.operator == TOKEN_TYPE.ASTERISK:
@@ -775,7 +1152,24 @@ def compile_source(source: str, module_name: str = "nitro",
                   entry_name: str | None = None) -> ir.Module:
     tokens = Lexer(source).tokenize()
     node = Parser(tokens).parse()
+    if isinstance(node, Program):
+        source_module_name = Path(module_name).stem
+        return CodeGenerator(module_name).generate_sources(
+            {source_module_name: node}, entry_name
+        )
     return generate_module(node, module_name, entry_name)
+
+
+def compile_sources(sources: dict[str, str], module_name: str = "nitro_program",
+                    entry_name: str | None = None,
+                    library_mode: bool = False) -> ir.Module:
+    programs = {
+        name: Parser(Lexer(source).tokenize()).parse()
+        for name, source in sources.items()
+    }
+    if any(not isinstance(program, Program) for program in programs.values()):
+        raise CodegenError("each source file must contain a Nitro module program")
+    return CodeGenerator(module_name).generate_sources(programs, entry_name, library_mode)
 
 
 def verify_module(module: ir.Module) -> llvm.ModuleRef:
@@ -784,13 +1178,26 @@ def verify_module(module: ir.Module) -> llvm.ModuleRef:
     return parsed_module
 
 
-def compile_module(module: ir.Module) -> bytes:
+def compile_module(module: ir.Module, target_triple: str | None = None,
+                   optimization: int = 0) -> bytes:
     llvm.initialize_all_targets()
     llvm.initialize_all_asmprinters()
-    target = llvm.Target.from_default_triple()
-    target_machine = target.create_target_machine()
+    triple = target_triple or llvm.get_default_triple()
+    try:
+        target = llvm.Target.from_triple(triple)
+    except (RuntimeError, ValueError) as error:
+        raise CodegenError(f"unsupported target triple {triple!r}: {error}") from error
+    # Nitro objects are often linked directly with ``-nostdlib``.  LLVM's
+    # default relocation model on some Unix targets emits GOT-based accesses,
+    # which require startup/linker support that such links deliberately omit.
+    # Static relocations keep references self-contained for a normal executable.
+    target_machine = target.create_target_machine(reloc="static", opt=optimization)
     parsed_module = llvm.parse_assembly(str(module))
-    parsed_module.triple = llvm.get_default_triple()
+    parsed_module.triple = triple
     parsed_module.data_layout = str(target_machine.target_data)
+    if optimization:
+        tuning = llvm.create_pipeline_tuning_options(speed_level=optimization)
+        pass_builder = llvm.create_pass_builder(target_machine, tuning)
+        pass_builder.getModulePassManager().run(parsed_module, pass_builder)
     parsed_module.verify()
     return target_machine.emit_object(parsed_module)

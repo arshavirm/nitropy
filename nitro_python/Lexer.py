@@ -55,6 +55,11 @@ _VALUE_KEYWORDS = {
     "const": TOKEN_TYPE.CONST,
     "volatile": TOKEN_TYPE.VOLATILE,
     "entry": TOKEN_TYPE.ENTRY,
+    "if": TOKEN_TYPE.IF,
+    "else": TOKEN_TYPE.ELSE,
+    "module": TOKEN_TYPE.MODULE,
+    "import": TOKEN_TYPE.IMPORT,
+    "export": TOKEN_TYPE.EXPORT,
 }
 
 
@@ -224,4 +229,5 @@ class LexerError(Exception):
             message = "unterminated multiline comment"
         else:
             message = f"illegal token {token.value!r}"
+        self.message = message
         super().__init__(f"{message} at index {token.pos}")

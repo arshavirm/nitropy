@@ -35,6 +35,12 @@ class Identifier:
 
 
 @dataclass(frozen=True)
+class MemberAccess:
+    value: "Expression"
+    member: str
+
+
+@dataclass(frozen=True)
 class AddressOf:
     operand: "Expression"
 
@@ -64,7 +70,8 @@ class BinaryOperation:
 
 
 Expression = (NumberLiteral | TextLiteral | BooleanLiteral | NullLiteral |
-              Identifier | AddressOf | Cast | ArrayLiteral | UnaryOperation | BinaryOperation)
+              Identifier | MemberAccess | AddressOf | Cast | ArrayLiteral |
+              UnaryOperation | BinaryOperation)
 
 
 @dataclass(frozen=True)
@@ -83,15 +90,49 @@ class VariableDeclaration:
     type_spec: TypeSpec
     name: str
     initializer: Expression | None
+    exported: bool = False
+
+
+@dataclass(frozen=True)
+class IfStatement:
+    branches: tuple[tuple[Expression, "Block"], ...]
+    else_block: "Block | None" = None
+
+
+@dataclass(frozen=True)
+class ImportDeclaration:
+    path: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ModuleDeclaration:
+    name: str
+    statements: tuple["Statement", ...]
+    exported: bool = False
+
+
+Statement = VariableDeclaration | IfStatement | ImportDeclaration | ModuleDeclaration
+
+
+@dataclass(frozen=True)
+class Block:
+    statements: tuple[Statement, ...]
 
 
 @dataclass(frozen=True)
 class EntryPoint:
     name: str
-    declarations: tuple[VariableDeclaration, ...]
+    statements: tuple[Statement, ...]
+
+    @property
+    def declarations(self) -> tuple[VariableDeclaration, ...]:
+        """Top-level declarations, retained for compatibility with older AST users."""
+        return tuple(statement for statement in self.statements
+                     if isinstance(statement, VariableDeclaration))
 
 
 @dataclass(frozen=True)
 class Program:
     declarations: tuple[VariableDeclaration, ...]
     entries: tuple[EntryPoint, ...] = ()
+    statements: tuple[Statement, ...] | None = None

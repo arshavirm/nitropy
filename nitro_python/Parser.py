@@ -1,6 +1,7 @@
 from .AST import (
     AddressOf, ArrayLiteral, BinaryOperation, BooleanLiteral, Cast, Expression,
     EntryPoint, Identifier, NullLiteral, NumberLiteral, Program, TextLiteral, TypeSpec,
+    Block, IfStatement, ImportDeclaration, MemberAccess, ModuleDeclaration,
     UnaryOperation, VariableDeclaration,
 )
 from .Token import TOKEN_TYPE, Token
@@ -67,12 +68,16 @@ class Parser:
         if self._starts_program():
             declarations = []
             entries = []
+            statements = []
             while self.current.type != TOKEN_TYPE.EOF:
                 if self.current.type == TOKEN_TYPE.ENTRY:
                     entries.append(self.parse_entry())
                 else:
-                    declarations.append(self.parse_declaration())
-            return Program(tuple(declarations), tuple(entries))
+                    statement = self.parse_statement()
+                    statements.append(statement)
+                    if isinstance(statement, VariableDeclaration):
+                        declarations.append(statement)
+            return Program(tuple(declarations), tuple(entries), tuple(statements))
 
         expression = self.parse_expression()
         if self.current.type != TOKEN_TYPE.EOF:
@@ -85,19 +90,85 @@ class Parser:
                 (self.current.type == TOKEN_TYPE.ID and self.current.value in _TYPE_NAMES))
 
     def _starts_program(self) -> bool:
-        return self._starts_declaration() or self.current.type == TOKEN_TYPE.ENTRY
+        return (self._starts_declaration() or
+                self.current.type in {TOKEN_TYPE.ENTRY, TOKEN_TYPE.IF,
+                                      TOKEN_TYPE.IMPORT, TOKEN_TYPE.MODULE,
+                                      TOKEN_TYPE.EXPORT})
 
     def parse_entry(self) -> EntryPoint:
         self.expect(TOKEN_TYPE.ENTRY, "'entry'")
         name = self.expect(TOKEN_TYPE.ID, "an entry name")
         self.expect(TOKEN_TYPE.LBRACE, "'{'")
-        declarations = []
-        while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
-            declarations.append(self.parse_declaration())
+        statements = self.parse_block_contents()
         self.expect(TOKEN_TYPE.RBRACE, "'}'")
-        return EntryPoint(name.value or "", tuple(declarations))
+        return EntryPoint(name.value or "", tuple(statements))
 
-    def parse_declaration(self) -> VariableDeclaration:
+    def parse_block_contents(self):
+        statements = []
+        while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
+            statements.append(self.parse_statement())
+        return statements
+
+    def parse_block(self) -> Block:
+        self.expect(TOKEN_TYPE.LBRACE, "'{'")
+        statements = self.parse_block_contents()
+        self.expect(TOKEN_TYPE.RBRACE, "'}'")
+        return Block(tuple(statements))
+
+    def parse_statement(self):
+        if self.current.type == TOKEN_TYPE.EXPORT:
+            self.advance()
+            if self.current.type == TOKEN_TYPE.MODULE:
+                return self.parse_module(exported=True)
+            if self._starts_declaration():
+                return self.parse_declaration(exported=True)
+            raise ParseError("expected a declaration or module after 'export'", self.current)
+        if self.current.type == TOKEN_TYPE.IMPORT:
+            return self.parse_import()
+        if self.current.type == TOKEN_TYPE.MODULE:
+            return self.parse_module()
+        if self.current.type == TOKEN_TYPE.IF:
+            return self.parse_if_statement()
+        if self._starts_declaration():
+            return self.parse_declaration()
+        raise ParseError("expected a declaration, import, module, or if statement", self.current)
+
+    def parse_import(self) -> ImportDeclaration:
+        self.expect(TOKEN_TYPE.IMPORT, "'import'")
+        path = [self.expect(TOKEN_TYPE.ID, "a module or member name").value or ""]
+        while self.current.type == TOKEN_TYPE.PERIOD:
+            self.advance()
+            path.append(self.expect(TOKEN_TYPE.ID, "a member name").value or "")
+        self.expect(TOKEN_TYPE.SEMICOLON, "';'")
+        return ImportDeclaration(tuple(path))
+
+    def parse_module(self, exported: bool = False) -> ModuleDeclaration:
+        self.expect(TOKEN_TYPE.MODULE, "'module'")
+        name = self.expect(TOKEN_TYPE.ID, "a module name")
+        self.expect(TOKEN_TYPE.LBRACE, "'{'")
+        statements = self.parse_block_contents()
+        self.expect(TOKEN_TYPE.RBRACE, "'}'")
+        return ModuleDeclaration(name.value or "", tuple(statements), exported)
+
+    def parse_if_statement(self) -> IfStatement:
+        branches = []
+        self.expect(TOKEN_TYPE.IF, "'if'")
+        condition = self.parse_expression()
+        branches.append((condition, self.parse_block()))
+
+        else_block = None
+        while self.current.type == TOKEN_TYPE.ELSE:
+            self.advance()
+            if self.current.type == TOKEN_TYPE.IF:
+                self.advance()
+                condition = self.parse_expression()
+                branches.append((condition, self.parse_block()))
+            else:
+                else_block = self.parse_block()
+                break
+        return IfStatement(tuple(branches), else_block)
+
+    def parse_declaration(self, exported: bool = False) -> VariableDeclaration:
         type_spec = self.parse_type_spec(allow_qualifiers=True, allow_alignment=True)
         name_token = self.expect(TOKEN_TYPE.ID, "a variable name")
         initializer = None
@@ -108,7 +179,7 @@ class Parser:
             else:
                 initializer = self.parse_expression()
         self.expect(TOKEN_TYPE.SEMICOLON, "';'")
-        return VariableDeclaration(type_spec, name_token.value or "", initializer)
+        return VariableDeclaration(type_spec, name_token.value or "", initializer, exported)
 
     def parse_type_spec(self, allow_qualifiers: bool = False,
                         allow_alignment: bool = False) -> TypeSpec:
@@ -216,7 +287,15 @@ class Parser:
             if operator.type == TOKEN_TYPE.BITWISE_AND:
                 return AddressOf(self.parse_unary())
             return UnaryOperation(operator.type, self.parse_unary())
-        return self.parse_primary()
+        return self.parse_postfix()
+
+    def parse_postfix(self) -> Expression:
+        expression = self.parse_primary()
+        while self.current.type == TOKEN_TYPE.PERIOD:
+            self.advance()
+            member = self.expect(TOKEN_TYPE.ID, "a member name")
+            expression = MemberAccess(expression, member.value or "")
+        return expression
 
     def _looks_like_cast(self) -> bool:
         if self.current.type != TOKEN_TYPE.LPAREN or self.index + 1 >= len(self.tokens):

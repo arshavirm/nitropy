@@ -11,8 +11,10 @@ The compiler currently handles core Nitro programs, including:
 - Integer, floating-point, boolean, character, string, and null values.
 - Fixed-width signed and unsigned integers, `f32`, `f64`, `bool`, `void`, `isize`, and `usize` types.
 - Typed variables, arrays, pointers, pointer dereferencing, and address-of expressions.
+- File modules, nested modules, private-by-default symbols, exports, and imports.
 - `const`, `volatile`, and explicit memory alignment on variables.
 - Arithmetic, comparison, logical, and bit-shift operators.
+- `if`, `else if`, and `else` conditional branching with boolean conditions.
 - Equal-size reinterpret casts, including pointer and array types.
 - Single-line (`//`) and multiline (`/* ... */`) comments.
 - Named `entry` blocks, selected by the compiler when compiling a program.
@@ -25,9 +27,15 @@ Nitro is actively evolving. The compiler currently focuses on the language featu
 - Python 3.10 or newer
 - `llvmlite` (installed automatically with Nitro)
 
-## Install from the repository
+## Install
 
-Clone the implementation and install it with pip:
+Install the published package from PyPI:
+
+```console
+python -m pip install nitro-python
+```
+
+To install directly from the source repository instead:
 
 ```console
 git clone https://github.com/arshavirm/nitropy.git
@@ -35,7 +43,7 @@ cd nitropy
 python -m pip install .
 ```
 
-For development, use an editable install:
+For development, install the source in editable mode:
 
 ```console
 python -m pip install -e .
@@ -73,8 +81,13 @@ nitro [OPTIONS] SOURCE [SOURCE ...]
 
 | Option | Description |
 | --- | --- |
-| `--entry NAME` | Select the named `entry` block to compile. Required when the source declares entries. |
-| `-c`, `--emit-object` | Write a native object file (`.o`) for each source instead of printing LLVM IR. |
+| `--entry NAME` | Select the named `entry` block to compile. Required when any loaded module declares entries. |
+| `-c`, `--emit-object` | Write one native object file (`.o`) for the compiled module set instead of printing LLVM IR. |
+| `-o FILE`, `--output FILE` | Set the object output path; also sets the LLVM module name from the output file stem. Requires `-c`. |
+| `-O0` through `-O3`, `-O` | Set optimization level. `-O` is equivalent to `-O2`; the default is `-O0`. |
+| `--opt-level LEVEL` | Set optimization level from 0 through 3. |
+| `--target TRIPLE` | Choose the LLVM target triple used for native object generation. |
+| `-l`, `--library` | Compile in library mode, ignoring all declared entry blocks. |
 | `--color auto\|always\|never` | Control colored status and error messages. The default is `auto`. |
 | `-v`, `--verbose` | Show compilation progress. |
 | `-q`, `--quiet` | Suppress successful output and show errors only. |
@@ -87,10 +100,44 @@ Examples:
 nitro --help
 nitro --version
 nitro --entry hello --verbose hello.nitro
-nitro --entry hello --color never --emit-object hello.nitro
+nitro -c -O2 --target x86_64-pc-cygwin --entry hello -o hello.o hello.nitro
+nitro -c -O3 -l -o libhello.o hello.nitro
 ```
 
+Compiler errors are written to standard error. Lexer and parser diagnostics include the source file, line, and column; code generation diagnostics include the affected module or symbol when available.
+
 Each `entry` is a named, no-return program entry point. Since Nitro has no required C library `main`, choose the entry to compile with `--entry NAME`. Entry blocks are not callable from Nitro code.
+
+## Modules
+
+Each `.nitro` file is a module named after its file stem. Module names must begin with an ASCII letter or `_` and may then contain ASCII letters, digits, and `_`. Declarations are private to their module unless marked with `export`.
+
+For example, `test1.nitro` can expose a value:
+
+```nitro
+f32 pi_private = 3.14;
+export f32 pi_public = 3.14;
+```
+
+Another source file can import the module or a specific exported member:
+
+```nitro
+import test1;
+import test1.pi_public;
+
+entry app {
+    f32 a = test1.pi_public;
+    f32 b = pi_public;
+}
+```
+
+Compiling `test2.nitro` automatically finds `test1.nitro` beside it and includes the imported module in the output:
+
+```console
+nitro --entry app test2.nitro
+```
+
+Nested modules use the same dotted member syntax, such as `Mylib.A.y`. Export nested modules with `export module Name { ... }` when other file modules need to access them. Nitro mangles module and member symbols as needed; entry point names remain unmangled for linking.
 
 ## License
 

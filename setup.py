@@ -14,6 +14,8 @@ setup(
     name="nitro-python",
     version=version,
     description="Compiler for the Nitro programming language",
+    long_description=Path("README.md").read_text(encoding="utf-8"),
+    long_description_content_type="text/markdown",
     author="Arshavir Mirzakhani",
     author_email="mail@arshavirm.com",
     license="MIT",
