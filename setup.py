@@ -17,7 +17,7 @@ setup(
     author="Arshavir Mirzakhani",
     author_email="mail@arshavirm.com",
     license="MIT",
-    packages=["nitro_py"],
+    packages=["nitro-python"],
     python_requires=">=3.10",
     install_requires=["llvmlite"],
     entry_points={
