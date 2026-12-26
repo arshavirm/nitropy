@@ -52,6 +52,12 @@ class Cast:
 
 
 @dataclass(frozen=True)
+class Call:
+    callee: "Expression"
+    arguments: tuple["Expression", ...]
+
+
+@dataclass(frozen=True)
 class ArrayLiteral:
     elements: tuple["Expression", ...]
 
@@ -71,7 +77,7 @@ class BinaryOperation:
 
 Expression = (NumberLiteral | TextLiteral | BooleanLiteral | NullLiteral |
               Identifier | MemberAccess | AddressOf | Cast | ArrayLiteral |
-              UnaryOperation | BinaryOperation)
+              UnaryOperation | BinaryOperation | Call)
 
 
 @dataclass(frozen=True)
@@ -83,6 +89,12 @@ class TypeSpec:
     is_const: bool = False
     is_volatile: bool = False
     alignment: int | None = None
+    function_return: "TypeSpec | None" = None
+    function_parameters: tuple["TypeSpec", ...] = ()
+
+    @property
+    def is_function(self) -> bool:
+        return self.function_return is not None
 
 
 @dataclass(frozen=True)
@@ -94,9 +106,82 @@ class VariableDeclaration:
 
 
 @dataclass(frozen=True)
+class ExposeDeclaration:
+    external_name: str
+    local_name: str
+
+
+@dataclass(frozen=True)
+class ForeignDeclaration:
+    name: str
+    type_spec: TypeSpec
+    exported: bool = False
+
+
+@dataclass(frozen=True)
+class FunctionDeclaration:
+    return_type: TypeSpec
+    name: str
+    parameters: tuple[VariableDeclaration, ...]
+    body: "Block"
+    exported: bool = False
+
+
+@dataclass(frozen=True)
+class ReturnStatement:
+    value: Expression | None = None
+
+
+@dataclass(frozen=True)
+class ExpressionStatement:
+    expression: Expression
+
+
+@dataclass(frozen=True)
+class Assignment:
+    target: str
+    operator: TOKEN_TYPE
+    value: Expression
+
+
+@dataclass(frozen=True)
 class IfStatement:
     branches: tuple[tuple[Expression, "Block"], ...]
     else_block: "Block | None" = None
+
+
+@dataclass(frozen=True)
+class WhileStatement:
+    condition: Expression
+    body: "Block"
+
+
+@dataclass(frozen=True)
+class ForStatement:
+    initializer: VariableDeclaration
+    condition: Expression
+    increment: Assignment
+    body: "Block"
+
+
+@dataclass(frozen=True)
+class LoopStatement:
+    body: "Block"
+
+
+@dataclass(frozen=True)
+class BreakStatement:
+    pass
+
+
+@dataclass(frozen=True)
+class ContinueStatement:
+    pass
+
+
+@dataclass(frozen=True)
+class BlockStatement:
+    block: "Block"
 
 
 @dataclass(frozen=True)
@@ -111,7 +196,11 @@ class ModuleDeclaration:
     exported: bool = False
 
 
-Statement = VariableDeclaration | IfStatement | ImportDeclaration | ModuleDeclaration
+Statement = (VariableDeclaration | IfStatement | WhileStatement | ForStatement | LoopStatement |
+             BreakStatement | ContinueStatement | BlockStatement |
+             ImportDeclaration | ModuleDeclaration | ExposeDeclaration |
+             ForeignDeclaration | FunctionDeclaration | ReturnStatement |
+             ExpressionStatement | Assignment)
 
 
 @dataclass(frozen=True)

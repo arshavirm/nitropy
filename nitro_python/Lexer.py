@@ -56,10 +56,19 @@ _VALUE_KEYWORDS = {
     "volatile": TOKEN_TYPE.VOLATILE,
     "entry": TOKEN_TYPE.ENTRY,
     "if": TOKEN_TYPE.IF,
+    "while": TOKEN_TYPE.WHILE,
+    "for": TOKEN_TYPE.FOR,
+    "loop": TOKEN_TYPE.LOOP,
+    "break": TOKEN_TYPE.BREAK,
+    "continue": TOKEN_TYPE.CONTINUE,
     "else": TOKEN_TYPE.ELSE,
     "module": TOKEN_TYPE.MODULE,
     "import": TOKEN_TYPE.IMPORT,
     "export": TOKEN_TYPE.EXPORT,
+    "expose": TOKEN_TYPE.EXPOSE,
+    "foreign": TOKEN_TYPE.FOREIGN,
+    "func": TOKEN_TYPE.FUNC,
+    "return": TOKEN_TYPE.RETURN,
 }
 
 

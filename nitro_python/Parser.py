@@ -1,8 +1,11 @@
 from .AST import (
-    AddressOf, ArrayLiteral, BinaryOperation, BooleanLiteral, Cast, Expression,
-    EntryPoint, Identifier, NullLiteral, NumberLiteral, Program, TextLiteral, TypeSpec,
+    AddressOf, ArrayLiteral, Assignment, BinaryOperation, BooleanLiteral, Call, Cast,
+    Expression, ExpressionStatement, BlockStatement, BreakStatement,
+    ContinueStatement, EntryPoint,
+    ExposeDeclaration, ForeignDeclaration, ForStatement, FunctionDeclaration, LoopStatement,
+    NullLiteral, NumberLiteral, Program, ReturnStatement, TextLiteral, TypeSpec,
     Block, IfStatement, ImportDeclaration, MemberAccess, ModuleDeclaration,
-    UnaryOperation, VariableDeclaration,
+    UnaryOperation, VariableDeclaration, WhileStatement,
 )
 from .Token import TOKEN_TYPE, Token
 
@@ -87,13 +90,38 @@ class Parser:
     def _starts_declaration(self) -> bool:
         return (self.current.type == TOKEN_TYPE.CONST or
                 self.current.type == TOKEN_TYPE.VOID or
+                (self.current.type == TOKEN_TYPE.FUNC and
+                 not self._looks_like_function_declaration()) or
                 (self.current.type == TOKEN_TYPE.ID and self.current.value in _TYPE_NAMES))
+
+    def _looks_like_function_declaration(self) -> bool:
+        if self.current.type != TOKEN_TYPE.FUNC:
+            return False
+        index = self.index + 1
+        if index >= len(self.tokens):
+            return False
+        return_type = self.tokens[index]
+        if return_type.type != TOKEN_TYPE.VOID and not (
+            return_type.type == TOKEN_TYPE.ID and return_type.value in _TYPE_NAMES
+        ):
+            return False
+        index += 1
+        while index < len(self.tokens) and self.tokens[index].type == TOKEN_TYPE.ASTERISK:
+            index += 1
+        return (index + 1 < len(self.tokens)
+                and self.tokens[index].type == TOKEN_TYPE.ID
+                and self.tokens[index + 1].type == TOKEN_TYPE.LPAREN)
 
     def _starts_program(self) -> bool:
         return (self._starts_declaration() or
                 self.current.type in {TOKEN_TYPE.ENTRY, TOKEN_TYPE.IF,
+                                      TOKEN_TYPE.WHILE, TOKEN_TYPE.LOOP, TOKEN_TYPE.FOR,
+                                      TOKEN_TYPE.BREAK, TOKEN_TYPE.CONTINUE,
+                                      TOKEN_TYPE.LBRACE,
                                       TOKEN_TYPE.IMPORT, TOKEN_TYPE.MODULE,
-                                      TOKEN_TYPE.EXPORT})
+                                      TOKEN_TYPE.EXPORT, TOKEN_TYPE.EXPOSE,
+                                      TOKEN_TYPE.FOREIGN, TOKEN_TYPE.FUNC,
+                                      TOKEN_TYPE.RETURN})
 
     def parse_entry(self) -> EntryPoint:
         self.expect(TOKEN_TYPE.ENTRY, "'entry'")
@@ -116,22 +144,88 @@ class Parser:
         return Block(tuple(statements))
 
     def parse_statement(self):
+        if self.current.type == TOKEN_TYPE.LBRACE:
+            return BlockStatement(self.parse_block())
         if self.current.type == TOKEN_TYPE.EXPORT:
             self.advance()
             if self.current.type == TOKEN_TYPE.MODULE:
                 return self.parse_module(exported=True)
             if self._starts_declaration():
                 return self.parse_declaration(exported=True)
+            if self.current.type == TOKEN_TYPE.FUNC:
+                return self.parse_function(exported=True)
             raise ParseError("expected a declaration or module after 'export'", self.current)
+        if self.current.type == TOKEN_TYPE.EXPOSE:
+            self.advance()
+            external_name = self.expect(TOKEN_TYPE.ID, "an external symbol name")
+            local_name = self.expect(TOKEN_TYPE.ID, "a Nitro symbol name")
+            self.expect(TOKEN_TYPE.SEMICOLON, "';'")
+            return ExposeDeclaration(external_name.value or "", local_name.value or "")
+        if self.current.type == TOKEN_TYPE.FOREIGN:
+            self.advance()
+            name = self.expect(TOKEN_TYPE.ID, "a foreign symbol name")
+            type_spec = self.parse_type_spec(allow_qualifiers=True, allow_alignment=True)
+            self.expect(TOKEN_TYPE.SEMICOLON, "';'")
+            return ForeignDeclaration(name.value or "", type_spec)
+        if self.current.type == TOKEN_TYPE.FUNC and self._looks_like_function_declaration():
+            return self.parse_function()
+        if self.current.type == TOKEN_TYPE.RETURN:
+            self.advance()
+            value = None if self.current.type in {TOKEN_TYPE.SEMICOLON, TOKEN_TYPE.RBRACE} else self.parse_expression()
+            if self.current.type == TOKEN_TYPE.SEMICOLON:
+                self.advance()
+            return ReturnStatement(value)
         if self.current.type == TOKEN_TYPE.IMPORT:
             return self.parse_import()
         if self.current.type == TOKEN_TYPE.MODULE:
             return self.parse_module()
         if self.current.type == TOKEN_TYPE.IF:
             return self.parse_if_statement()
+        if self.current.type == TOKEN_TYPE.WHILE:
+            self.advance()
+            condition = self.parse_expression()
+            return WhileStatement(condition, self.parse_block())
+        if self.current.type == TOKEN_TYPE.FOR:
+            return self.parse_for_statement()
+        if self.current.type == TOKEN_TYPE.LOOP:
+            self.advance()
+            return LoopStatement(self.parse_block())
+        if self.current.type == TOKEN_TYPE.BREAK:
+            self.advance()
+            self.expect(TOKEN_TYPE.SEMICOLON, "';'")
+            return BreakStatement()
+        if self.current.type == TOKEN_TYPE.CONTINUE:
+            self.advance()
+            self.expect(TOKEN_TYPE.SEMICOLON, "';'")
+            return ContinueStatement()
         if self._starts_declaration():
             return self.parse_declaration()
-        raise ParseError("expected a declaration, import, module, or if statement", self.current)
+        if self.current.type == TOKEN_TYPE.ID:
+            expression = self.parse_expression()
+            self.expect(TOKEN_TYPE.SEMICOLON, "';'")
+            return ExpressionStatement(expression)
+        raise ParseError(
+            "expected a declaration, import, module, or control-flow statement",
+            self.current,
+        )
+
+    def parse_for_statement(self) -> ForStatement:
+        self.expect(TOKEN_TYPE.FOR, "'for'")
+        if not self._starts_declaration():
+            raise ParseError("expected a variable declaration after 'for'", self.current)
+        initializer = self.parse_declaration()
+        condition = self.parse_expression()
+        self.expect(TOKEN_TYPE.SEMICOLON, "';'")
+        target = self.expect(TOKEN_TYPE.ID, "an increment target")
+        assignment_operators = {
+            TOKEN_TYPE.EQUAL, TOKEN_TYPE.PLUS_EQUAL, TOKEN_TYPE.MINUS_EQUAL,
+            TOKEN_TYPE.ASTERISK_EQUAL, TOKEN_TYPE.SLASH_EQUAL,
+        }
+        if self.current.type not in assignment_operators:
+            raise ParseError("expected an assignment in the for-loop increment", self.current)
+        operator = self.advance().type
+        increment = Assignment(target.value or "", operator, self.parse_expression())
+        return ForStatement(initializer, condition, increment, self.parse_block())
 
     def parse_import(self) -> ImportDeclaration:
         self.expect(TOKEN_TYPE.IMPORT, "'import'")
@@ -181,6 +275,26 @@ class Parser:
         self.expect(TOKEN_TYPE.SEMICOLON, "';'")
         return VariableDeclaration(type_spec, name_token.value or "", initializer, exported)
 
+    def parse_function(self, exported: bool = False) -> FunctionDeclaration:
+        self.expect(TOKEN_TYPE.FUNC, "'func'")
+        return_type = self.parse_type_spec()
+        name = self.expect(TOKEN_TYPE.ID, "a function name")
+        self.expect(TOKEN_TYPE.LPAREN, "'('")
+        parameters = []
+        if self.current.type != TOKEN_TYPE.RPAREN:
+            while True:
+                parameter_type = self.parse_type_spec()
+                parameter_name = self.expect(TOKEN_TYPE.ID, "a parameter name")
+                parameters.append(VariableDeclaration(
+                    parameter_type, parameter_name.value or "", None
+                ))
+                if self.current.type != TOKEN_TYPE.COMMA:
+                    break
+                self.advance()
+        self.expect(TOKEN_TYPE.RPAREN, "')'")
+        return FunctionDeclaration(return_type, name.value or "", tuple(parameters),
+                                   self.parse_block(), exported)
+
     def parse_type_spec(self, allow_qualifiers: bool = False,
                         allow_alignment: bool = False) -> TypeSpec:
         is_const = self.current.type == TOKEN_TYPE.CONST
@@ -189,8 +303,24 @@ class Parser:
         elif is_const:
             raise ParseError("qualifiers are not allowed in a cast type", self.current)
 
+        function_return = None
+        function_parameters = ()
         type_token = self.current
-        if type_token.type == TOKEN_TYPE.VOID:
+        if type_token.type == TOKEN_TYPE.FUNC:
+            self.advance()
+            function_return = self.parse_type_spec()
+            self.expect(TOKEN_TYPE.LPAREN, "'('")
+            parameter_types = []
+            if self.current.type != TOKEN_TYPE.RPAREN:
+                while True:
+                    parameter_types.append(self.parse_type_spec())
+                    if self.current.type != TOKEN_TYPE.COMMA:
+                        break
+                    self.advance()
+            self.expect(TOKEN_TYPE.RPAREN, "')'")
+            function_parameters = tuple(parameter_types)
+            type_name = "func"
+        elif type_token.type == TOKEN_TYPE.VOID:
             type_name = "void"
             self.advance()
         elif type_token.type == TOKEN_TYPE.ID and type_token.value in _TYPE_NAMES:
@@ -228,7 +358,8 @@ class Parser:
         if is_volatile:
             self.advance()
         return TypeSpec(type_name, pointer_depth, array_size, is_array,
-                        is_const, is_volatile, alignment)
+                        is_const, is_volatile, alignment, function_return,
+                        function_parameters)
 
     def parse_expression(self) -> Expression:
         return self.parse_logical_or()
@@ -291,17 +422,31 @@ class Parser:
 
     def parse_postfix(self) -> Expression:
         expression = self.parse_primary()
-        while self.current.type == TOKEN_TYPE.PERIOD:
-            self.advance()
-            member = self.expect(TOKEN_TYPE.ID, "a member name")
-            expression = MemberAccess(expression, member.value or "")
+        while True:
+            if self.current.type == TOKEN_TYPE.PERIOD:
+                self.advance()
+                member = self.expect(TOKEN_TYPE.ID, "a member name")
+                expression = MemberAccess(expression, member.value or "")
+            elif self.current.type == TOKEN_TYPE.LPAREN:
+                self.advance()
+                arguments = []
+                if self.current.type != TOKEN_TYPE.RPAREN:
+                    while True:
+                        arguments.append(self.parse_expression())
+                        if self.current.type != TOKEN_TYPE.COMMA:
+                            break
+                        self.advance()
+                self.expect(TOKEN_TYPE.RPAREN, "')'")
+                expression = Call(expression, tuple(arguments))
+            else:
+                break
         return expression
 
     def _looks_like_cast(self) -> bool:
         if self.current.type != TOKEN_TYPE.LPAREN or self.index + 1 >= len(self.tokens):
             return False
         type_token = self.tokens[self.index + 1]
-        if type_token.type == TOKEN_TYPE.VOID:
+        if type_token.type in {TOKEN_TYPE.VOID, TOKEN_TYPE.FUNC}:
             return True
         return type_token.type == TOKEN_TYPE.ID and type_token.value in _TYPE_NAMES
 

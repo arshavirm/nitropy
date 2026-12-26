@@ -11,10 +11,13 @@ The compiler currently handles core Nitro programs, including:
 - Integer, floating-point, boolean, character, string, and null values.
 - Fixed-width signed and unsigned integers, `f32`, `f64`, `bool`, `void`, `isize`, and `usize` types.
 - Typed variables, arrays, pointers, pointer dereferencing, and address-of expressions.
+- Typed functions, function pointers, calls, and return values.
 - File modules, nested modules, private-by-default symbols, exports, and imports.
+- `expose` and `foreign` declarations for stable external variable and function symbols.
 - `const`, `volatile`, and explicit memory alignment on variables.
 - Arithmetic, comparison, logical, and bit-shift operators.
-- `if`, `else if`, and `else` conditional branching with boolean conditions.
+- `if`, `else if`, and `else` branching, `while` and `loop` iteration, and scoped nested blocks.
+- `break` and `continue` control flow inside loops.
 - Equal-size reinterpret casts, including pointer and array types.
 - Single-line (`//`) and multiline (`/* ... */`) comments.
 - Named `entry` blocks, selected by the compiler when compiling a program.
@@ -72,6 +75,24 @@ nitro --entry hello --emit-object hello.nitro
 ```
 
 This writes `hello.o` next to the source file. The compiler emits the object file; linking it into an executable is a separate step.
+
+## Python API
+
+The package exposes the same compiler steps for Python tools:
+
+```python
+from nitro_python import compile_source, compile_module, verify_module
+
+module = compile_source(
+    "entry hello { i32 answer = 6 * 7; }",
+    module_name="hello.nitro",
+    entry_name="hello",
+)
+verify_module(module)
+object_bytes = compile_module(module, optimization=2)
+```
+
+Use `compile_sources()` for a mapping of module names to source text, or `compile_programs()` when the source files have already been parsed. `compile_module()` accepts an optional LLVM target triple and optimization level from 0 through 3.
 
 ## Command-line options
 
