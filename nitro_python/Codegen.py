@@ -1429,6 +1429,46 @@ class CodeGenerator:
     ) -> tuple[ir.Value, ir.Type, bool, TypeSpec] | None:
         if isinstance(expression, Identifier):
             return self.variables.get(expression.name)
+        if (
+            isinstance(expression, UnaryOperation)
+            and expression.operator == TOKEN_TYPE.ASTERISK
+        ):
+            pointer_info = self._infer_expression_type(expression.operand)
+            pointer, _ = self._emit_expression(expression.operand)
+            if not isinstance(pointer.type, ir.PointerType):
+                raise CodegenError("cannot dereference a non-pointer value")
+            if isinstance(pointer.type.pointee, ir.FunctionType):
+                raise CodegenError(
+                    "a function pointer cannot be used as a data reference"
+                )
+
+            pointer_spec = self._expression_spec(expression.operand)
+            if pointer_spec is not None and pointer_spec.pointer_depth > 0:
+                pointee_spec = TypeSpec(
+                    pointer_spec.name,
+                    pointer_spec.pointer_depth - 1,
+                    None,
+                    False,
+                    False,
+                    False,
+                    None,
+                    pointer_spec.function_return,
+                    pointer_spec.function_parameters,
+                    pointer_spec.aggregate_definition,
+                )
+            else:
+                pointer_name = pointer_info[1] if pointer_info is not None else None
+                pointer_depth = (
+                    len(pointer_name) - len(pointer_name.rstrip("*"))
+                    if pointer_name
+                    else 0
+                )
+                if pointer_depth == 0:
+                    raise CodegenError("cannot determine the dereferenced value type")
+                pointee_spec = TypeSpec(
+                    pointer_name[:-pointer_depth], pointer_depth - 1
+                )
+            return pointer, pointer.type.pointee, False, pointee_spec
         if not isinstance(expression, MemberAccess):
             return None
 
@@ -1436,10 +1476,11 @@ class CodeGenerator:
         if parent is not None:
             parent_slot, _, _, parent_spec = parent
             aggregate_info = self._aggregate_info_for_spec(parent_spec)
-            if aggregate_info is not None and aggregate_info.kind in {
-                "struct",
-                "union",
-            }:
+            if (
+                aggregate_info is not None
+                and aggregate_info.kind in {"struct", "union"}
+                and parent_spec.pointer_depth == 0
+            ):
                 for index, (field, field_type) in enumerate(aggregate_info.fields):
                     if field.name != expression.member:
                         continue
@@ -2109,11 +2150,57 @@ class CodeGenerator:
         if isinstance(expression, Identifier):
             item = self.variables.get(expression.name)
             return item[3] if item is not None else None
+        if (
+            isinstance(expression, UnaryOperation)
+            and expression.operator == TOKEN_TYPE.ASTERISK
+        ):
+            pointer_spec = self._expression_spec(expression.operand)
+            if pointer_spec is not None and pointer_spec.pointer_depth > 0:
+                return TypeSpec(
+                    pointer_spec.name,
+                    pointer_spec.pointer_depth - 1,
+                    None,
+                    False,
+                    False,
+                    False,
+                    None,
+                    pointer_spec.function_return,
+                    pointer_spec.function_parameters,
+                    pointer_spec.aggregate_definition,
+                )
+            pointer_info = self._infer_expression_type(expression.operand)
+            pointer_name = pointer_info[1] if pointer_info is not None else None
+            pointer_depth = (
+                len(pointer_name) - len(pointer_name.rstrip("*")) if pointer_name else 0
+            )
+            if pointer_depth == 0:
+                return None
+            return TypeSpec(pointer_name[:-pointer_depth], pointer_depth - 1)
+        if isinstance(expression, AddressOf):
+            value_spec = self._expression_spec(expression.operand)
+            if value_spec is None:
+                return None
+            return TypeSpec(
+                value_spec.name,
+                value_spec.pointer_depth + 1,
+                value_spec.array_size,
+                value_spec.is_array,
+                False,
+                False,
+                None,
+                value_spec.function_return,
+                value_spec.function_parameters,
+                value_spec.aggregate_definition,
+            )
         if isinstance(expression, MemberAccess):
             parent_spec = self._expression_spec(expression.value)
             if parent_spec is not None:
                 info = self._aggregate_info_for_spec(parent_spec)
-                if info is not None and info.kind in {"struct", "union"}:
+                if (
+                    info is not None
+                    and info.kind in {"struct", "union"}
+                    and parent_spec.pointer_depth == 0
+                ):
                     for field, _ in info.fields:
                         if field.name == expression.member:
                             return field.type_spec
@@ -2550,13 +2637,25 @@ class CodeGenerator:
             )
         if isinstance(expression, UnaryOperation):
             if expression.operator == TOKEN_TYPE.ASTERISK:
-                pointer, _ = self._emit_expression(expression.operand)
-                if not isinstance(pointer.type, ir.PointerType):
-                    raise CodegenError("cannot dereference a non-pointer value")
-                value = self.builder.load(pointer)
+                lvalue = self._resolve_lvalue(expression)
+                if lvalue is None:
+                    raise CodegenError("dereference does not refer to a value")
+                slot, value_type, is_volatile, spec = lvalue
+                if isinstance(value_type, ir.ArrayType):
+                    raise CodegenError(
+                        "array values can only be used in array casts or initializers"
+                    )
+                if is_volatile:
+                    value = _VolatileLoad(self.builder.block, slot)
+                    self.builder._insert(value)
+                else:
+                    value = self.builder.load(slot)
                 if expected_type is not None:
+                    self._validate_value_type(
+                        self._type_name(spec), value_type, expected_name, expected_type
+                    )
                     value = self._coerce(
-                        value, expected_type, expected_name=expected_name
+                        value, expected_type, self._type_name(spec), expected_name
                     )
                 return value, isinstance(value.type, (ir.FloatType, ir.DoubleType))
             if expression.operator == TOKEN_TYPE.LOGICAL_NOT:

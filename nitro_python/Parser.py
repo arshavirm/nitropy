@@ -323,10 +323,22 @@ class Parser:
             return ContinueStatement()
         if self._starts_declaration():
             return self.parse_declaration()
-        if self.current.type == TOKEN_TYPE.ID:
-            if self._assignment_operator_after_target():
-                return self.parse_assignment_statement(semicolon=True)
+        if self.current.type in {
+            TOKEN_TYPE.ID,
+            TOKEN_TYPE.ASTERISK,
+            TOKEN_TYPE.LPAREN,
+        }:
             expression = self.parse_expression()
+            if self.current.type in _ASSIGNMENT_OPERATORS:
+                if not self._is_assignment_target(expression):
+                    raise ParseError(
+                        "expected a variable, field, or dereferenced pointer as assignment target",
+                        self.current,
+                    )
+                operator = self.advance().type
+                assignment = Assignment(expression, operator, self.parse_expression())
+                self.expect(TOKEN_TYPE.SEMICOLON, "';'")
+                return assignment
             self.expect(TOKEN_TYPE.SEMICOLON, "';'")
             return ExpressionStatement(expression)
         raise ParseError(
@@ -353,31 +365,11 @@ class Parser:
         self.expect(TOKEN_TYPE.SEMICOLON, "';'")
         return ForStatement(initializer, condition, increment, self.parse_statement())
 
-    def parse_assignment_statement(self, semicolon: bool) -> Assignment:
-        target = self.parse_postfix()
-        if not isinstance(target, (Identifier, MemberAccess)):
-            raise ParseError(
-                "expected a variable or field assignment target", self.current
-            )
-        if self.current.type not in _ASSIGNMENT_OPERATORS:
-            raise ParseError("expected an assignment operator", self.current)
-        operator = self.advance().type
-        assignment = Assignment(target, operator, self.parse_expression())
-        if semicolon:
-            self.expect(TOKEN_TYPE.SEMICOLON, "';'")
-        return assignment
-
-    def _assignment_operator_after_target(self) -> bool:
-        index = self.index + 1
-        while (
-            index + 1 < len(self.tokens)
-            and self.tokens[index].type == TOKEN_TYPE.PERIOD
-            and self.tokens[index + 1].type == TOKEN_TYPE.ID
-        ):
-            index += 2
-        return (
-            index < len(self.tokens)
-            and self.tokens[index].type in _ASSIGNMENT_OPERATORS
+    @staticmethod
+    def _is_assignment_target(expression: Expression) -> bool:
+        return isinstance(expression, (Identifier, MemberAccess)) or (
+            isinstance(expression, UnaryOperation)
+            and expression.operator == TOKEN_TYPE.ASTERISK
         )
 
     def parse_import(self) -> ImportDeclaration:
@@ -744,8 +736,20 @@ class Parser:
             operator = self.advance()
             if operator.type == TOKEN_TYPE.BITWISE_AND:
                 return AddressOf(self.parse_unary())
-            return UnaryOperation(operator.type, self.parse_unary())
+            operand = self.parse_unary()
+            if operator.type == TOKEN_TYPE.ASTERISK and isinstance(
+                operand, MemberAccess
+            ):
+                return self._dereference_member_base(operand)
+            return UnaryOperation(operator.type, operand)
         return self.parse_postfix()
+
+    def _dereference_member_base(self, expression: MemberAccess) -> MemberAccess:
+        if isinstance(expression.value, MemberAccess):
+            value = self._dereference_member_base(expression.value)
+        else:
+            value = UnaryOperation(TOKEN_TYPE.ASTERISK, expression.value)
+        return MemberAccess(value, expression.member)
 
     def parse_postfix(self) -> Expression:
         expression = self.parse_primary()
