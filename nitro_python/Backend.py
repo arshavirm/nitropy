@@ -19,8 +19,9 @@ def verify_module(module: ir.Module) -> llvm.ModuleRef:
         raise BackendError(f"LLVM module verification failed: {error}") from error
 
 
-def compile_module(module: ir.Module, target_triple: str | None = None,
-                   optimization: int = 0) -> bytes:
+def compile_module(
+    module: ir.Module, target_triple: str | None = None, optimization: int = 0
+) -> bytes:
     if optimization not in range(4):
         raise BackendError("optimization level must be between 0 and 3")
 
@@ -29,9 +30,7 @@ def compile_module(module: ir.Module, target_triple: str | None = None,
     triple = target_triple or llvm.get_default_triple()
     try:
         target = llvm.Target.from_triple(triple)
-        target_machine = target.create_target_machine(
-            reloc="static", opt=optimization
-        )
+        target_machine = target.create_target_machine(reloc="static", opt=optimization)
     except (RuntimeError, ValueError) as error:
         raise BackendError(f"cannot create target {triple!r}: {error}") from error
 
@@ -46,4 +45,6 @@ def compile_module(module: ir.Module, target_triple: str | None = None,
         parsed_module.verify()
         return target_machine.emit_object(parsed_module)
     except RuntimeError as error:
-        raise BackendError(f"LLVM object generation failed for {triple!r}: {error}") from error
+        raise BackendError(
+            f"LLVM object generation failed for {triple!r}: {error}"
+        ) from error

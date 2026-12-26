@@ -6,12 +6,17 @@ import re
 from pathlib import Path
 
 from .AST import (
-    BlockStatement, ForStatement, IfStatement, ImportDeclaration, LoopStatement,
-    ModuleDeclaration, Program, WhileStatement,
+    BlockStatement,
+    ForStatement,
+    IfStatement,
+    ImportDeclaration,
+    LoopStatement,
+    ModuleDeclaration,
+    Program,
+    WhileStatement,
 )
 from .Lexer import Lexer, LexerError
 from .Parser import ParseError, Parser
-
 
 _MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
@@ -34,7 +39,9 @@ def _source_imports(program: Program) -> tuple[ImportDeclaration, ...]:
                     visit(block.statements)
                 if statement.else_block is not None:
                     visit(statement.else_block.statements)
-            elif isinstance(statement, (WhileStatement, ForStatement, LoopStatement)):
+            elif isinstance(statement, ForStatement):
+                visit((statement.body,))
+            elif isinstance(statement, (WhileStatement, LoopStatement)):
                 visit(statement.body.statements)
             elif isinstance(statement, BlockStatement):
                 visit(statement.block.statements)
@@ -59,8 +66,7 @@ def _parse_source(path: Path, source: str) -> Program:
         source_line = lines[line - 1] if line <= len(lines) else ""
         pointer = " " * max(column - 1, 0) + "^"
         raise SourceLoadError(
-            f"{path}:{line}:{column}: {kind}: {detail}\n"
-            f"{source_line}\n{pointer}"
+            f"{path}:{line}:{column}: {kind}: {detail}\n" f"{source_line}\n{pointer}"
         ) from error
     if not isinstance(parsed, Program):
         raise SourceLoadError(f"{path}: source file does not contain a Nitro program")

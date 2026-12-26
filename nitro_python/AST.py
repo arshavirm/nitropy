@@ -75,9 +75,20 @@ class BinaryOperation:
     right: "Expression"
 
 
-Expression = (NumberLiteral | TextLiteral | BooleanLiteral | NullLiteral |
-              Identifier | MemberAccess | AddressOf | Cast | ArrayLiteral |
-              UnaryOperation | BinaryOperation | Call)
+Expression = (
+    NumberLiteral
+    | TextLiteral
+    | BooleanLiteral
+    | NullLiteral
+    | Identifier
+    | MemberAccess
+    | AddressOf
+    | Cast
+    | ArrayLiteral
+    | UnaryOperation
+    | BinaryOperation
+    | Call
+)
 
 
 @dataclass(frozen=True)
@@ -161,7 +172,7 @@ class ForStatement:
     initializer: VariableDeclaration
     condition: Expression
     increment: Assignment
-    body: "Block"
+    body: "Statement"
 
 
 @dataclass(frozen=True)
@@ -196,11 +207,24 @@ class ModuleDeclaration:
     exported: bool = False
 
 
-Statement = (VariableDeclaration | IfStatement | WhileStatement | ForStatement | LoopStatement |
-             BreakStatement | ContinueStatement | BlockStatement |
-             ImportDeclaration | ModuleDeclaration | ExposeDeclaration |
-             ForeignDeclaration | FunctionDeclaration | ReturnStatement |
-             ExpressionStatement | Assignment)
+Statement = (
+    VariableDeclaration
+    | IfStatement
+    | WhileStatement
+    | ForStatement
+    | LoopStatement
+    | BreakStatement
+    | ContinueStatement
+    | BlockStatement
+    | ImportDeclaration
+    | ModuleDeclaration
+    | ExposeDeclaration
+    | ForeignDeclaration
+    | FunctionDeclaration
+    | ReturnStatement
+    | ExpressionStatement
+    | Assignment
+)
 
 
 @dataclass(frozen=True)
@@ -216,8 +240,11 @@ class EntryPoint:
     @property
     def declarations(self) -> tuple[VariableDeclaration, ...]:
         """Top-level declarations, retained for compatibility with older AST users."""
-        return tuple(statement for statement in self.statements
-                     if isinstance(statement, VariableDeclaration))
+        return tuple(
+            statement
+            for statement in self.statements
+            if isinstance(statement, VariableDeclaration)
+        )
 
 
 @dataclass(frozen=True)

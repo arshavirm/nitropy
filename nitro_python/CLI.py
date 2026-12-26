@@ -11,7 +11,6 @@ from . import Codegen, __version__
 from . import ModuleLoader
 from .Terminal import Terminal
 
-
 VERSION = __version__
 
 
@@ -48,52 +47,105 @@ def _object_output_path(output: str | None, roots: tuple[Path, ...]) -> Path:
 def _argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nitro",
-        description=("Compile Nitro source modules and their imported dependencies to LLVM IR "
-                     "or a native object file."),
-        epilog=("Examples:\n"
-                "  nitro program.nitro\n"
-                "  nitro --entry test program.nitro\n"
-                "  nitro -c -O2 --entry test -o program.o program.nitro\n"
-                "  nitro -c -l -o library.o library.nitro"),
+        description=(
+            "Compile Nitro source modules and their imported dependencies to LLVM IR "
+            "or a native object file."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  nitro program.nitro\n"
+            "  nitro --entry test program.nitro\n"
+            "  nitro -c -O2 --entry test -o program.o program.nitro\n"
+            "  nitro -c -l -o library.o library.nitro"
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "sources", metavar="SOURCE", nargs="+",
-        help=("root .nitro source file(s); imported sibling modules are loaded "
-              "automatically"),
+        "sources",
+        metavar="SOURCE",
+        nargs="+",
+        help=(
+            "root .nitro source file(s); imported sibling modules are loaded "
+            "automatically"
+        ),
     )
     parser.set_defaults(optimization=0, optimization_requested=False)
-    parser.add_argument("-c", "--emit-object", action="store_true",
-                        help="write a native object file instead of printing LLVM IR")
     parser.add_argument(
-        "-o", "--output", metavar="FILE",
-        help=("object output path (requires -c; default: source.o for one root, "
-              "nitro_program.o for several)"),
+        "-c",
+        "--emit-object",
+        action="store_true",
+        help="write a native object file instead of printing LLVM IR",
     )
     parser.add_argument(
-        "--target", "--target-triple", dest="target_triple", metavar="TRIPLE",
+        "-o",
+        "--output",
+        metavar="FILE",
+        help=(
+            "object output path (requires -c; default: source.o for one root, "
+            "nitro_program.o for several)"
+        ),
+    )
+    parser.add_argument(
+        "--target",
+        "--target-triple",
+        dest="target_triple",
+        metavar="TRIPLE",
         help="LLVM target triple (applies to printed IR and object output)",
     )
-    parser.add_argument("-O", dest="optimization", action=_OptimizationAction,
-                        nargs=0, const=2, default=argparse.SUPPRESS,
-                        help="optimize native object output at level 2 (or use -O0 through -O3)")
-    parser.add_argument("--opt-level", dest="optimization", action=_OptimizationAction,
-                        choices=(0, 1, 2, 3), type=int, metavar="LEVEL",
-                        default=argparse.SUPPRESS,
-                        help="set native object optimization level (0-3)")
+    parser.add_argument(
+        "-O",
+        dest="optimization",
+        action=_OptimizationAction,
+        nargs=0,
+        const=2,
+        default=argparse.SUPPRESS,
+        help="optimize native object output at level 2 (or use -O0 through -O3)",
+    )
+    parser.add_argument(
+        "--opt-level",
+        dest="optimization",
+        action=_OptimizationAction,
+        choices=(0, 1, 2, 3),
+        type=int,
+        metavar="LEVEL",
+        default=argparse.SUPPRESS,
+        help="set native object optimization level (0-3)",
+    )
     for level in range(4):
-        parser.add_argument(f"-O{level}", dest="optimization", action=_OptimizationAction,
-                            nargs=0, const=level, default=argparse.SUPPRESS,
-                            help=argparse.SUPPRESS)
-    parser.add_argument("-l", "--library", dest="library_mode", action="store_true",
-                        help="compile as a library and ignore entry points")
-    parser.add_argument("--entry", metavar="NAME",
-                        help="select the entry point to compile (ignored with -l)")
-    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
-                        help="control colored status messages (default: auto)")
-    parser.add_argument("-v", "--verbose", action="store_true", help="show compilation progress")
+        parser.add_argument(
+            f"-O{level}",
+            dest="optimization",
+            action=_OptimizationAction,
+            nargs=0,
+            const=level,
+            default=argparse.SUPPRESS,
+            help=argparse.SUPPRESS,
+        )
+    parser.add_argument(
+        "-l",
+        "--library",
+        dest="library_mode",
+        action="store_true",
+        help="compile as a library and ignore entry points",
+    )
+    parser.add_argument(
+        "--entry",
+        metavar="NAME",
+        help="select the entry point to compile (ignored with -l)",
+    )
+    parser.add_argument(
+        "--color",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help="control colored status messages (default: auto)",
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="store_true", help="show compilation progress"
+    )
     parser.add_argument("-q", "--quiet", action="store_true", help="show only errors")
-    parser.add_argument("--version", action="version", version=f"Nitro Compiler {VERSION}")
+    parser.add_argument(
+        "--version", action="version", version=f"Nitro Compiler {VERSION}"
+    )
     return parser
 
 
@@ -130,7 +182,8 @@ def _compile_sources(arguments: Arguments, terminal: Terminal) -> bool:
             for module_name in programs:
                 terminal.info(f"loading module {module_name}")
         module = Codegen.compile_programs(
-            programs, entry_name=arguments.entry_name,
+            programs,
+            entry_name=arguments.entry_name,
             library_mode=arguments.library_mode,
         )
         if arguments.output:
@@ -140,10 +193,13 @@ def _compile_sources(arguments: Arguments, terminal: Terminal) -> bool:
         Codegen.verify_module(module)
         if arguments.emit_object:
             object_path = _object_output_path(arguments.output, roots)
-            object_path.write_bytes(Codegen.compile_module(
-                module, target_triple=arguments.target_triple,
-                optimization=arguments.optimization,
-            ))
+            object_path.write_bytes(
+                Codegen.compile_module(
+                    module,
+                    target_triple=arguments.target_triple,
+                    optimization=arguments.optimization,
+                )
+            )
             if not arguments.quiet:
                 terminal.success(f"wrote {object_path}")
         elif not arguments.quiet:

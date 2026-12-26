@@ -26,11 +26,11 @@ class Terminal:
         self.stream = stream or sys.stderr
         if color not in {"auto", "always", "never"}:
             raise ValueError(f"unknown color mode: {color}")
-        self.use_color = (
-            color == "always"
-            or (color == "auto" and self.stream.isatty()
-                and os.environ.get("TERM", "") != "dumb"
-                and "NO_COLOR" not in os.environ)
+        self.use_color = color == "always" or (
+            color == "auto"
+            and self.stream.isatty()
+            and os.environ.get("TERM", "") != "dumb"
+            and "NO_COLOR" not in os.environ
         )
 
     def _write(self, label: str, message: str, color: str) -> None:

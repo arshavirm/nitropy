@@ -1,6 +1,5 @@
 from .Token import TOKEN_TYPE, Token
 
-
 _MULTI_CHARACTER_TOKENS = {
     "+=": TOKEN_TYPE.PLUS_EQUAL,
     "-=": TOKEN_TYPE.MINUS_EQUAL,
@@ -109,7 +108,9 @@ class Lexer:
                 end = self.source.find("*/", self.index + 2)
                 if end < 0:
                     self.index = len(self.source)
-                    return Token(TOKEN_TYPE.ILLEGAL, self.source[start:self.index], start)
+                    return Token(
+                        TOKEN_TYPE.ILLEGAL, self.source[start : self.index], start
+                    )
                 self.index = end + 2
                 continue
             break
@@ -122,9 +123,11 @@ class Lexer:
 
         if _is_identifier_start(char):
             self.index += 1
-            while self.index < len(self.source) and _is_identifier_continue(self.source[self.index]):
+            while self.index < len(self.source) and _is_identifier_continue(
+                self.source[self.index]
+            ):
                 self.index += 1
-            value = self.source[start:self.index]
+            value = self.source[start : self.index]
             token_type = _VALUE_KEYWORDS.get(value, TOKEN_TYPE.ID)
             return Token(token_type, value, start)
 
@@ -138,35 +141,52 @@ class Lexer:
                 }[prefix]
                 self.index += 2
                 digits_start = self.index
-                while self.index < len(self.source) and self.source[self.index] in valid_digits:
+                while (
+                    self.index < len(self.source)
+                    and self.source[self.index] in valid_digits
+                ):
                     self.index += 1
                 if self.index == digits_start:
-                    while self.index < len(self.source) and _is_identifier_continue(self.source[self.index]):
+                    while self.index < len(self.source) and _is_identifier_continue(
+                        self.source[self.index]
+                    ):
                         self.index += 1
-                    return Token(TOKEN_TYPE.ILLEGAL, self.source[start:self.index], start)
-                if self.index < len(self.source) and _is_identifier_continue(self.source[self.index]):
-                    while self.index < len(self.source) and _is_identifier_continue(self.source[self.index]):
+                    return Token(
+                        TOKEN_TYPE.ILLEGAL, self.source[start : self.index], start
+                    )
+                if self.index < len(self.source) and _is_identifier_continue(
+                    self.source[self.index]
+                ):
+                    while self.index < len(self.source) and _is_identifier_continue(
+                        self.source[self.index]
+                    ):
                         self.index += 1
-                    return Token(TOKEN_TYPE.ILLEGAL, self.source[start:self.index], start)
+                    return Token(
+                        TOKEN_TYPE.ILLEGAL, self.source[start : self.index], start
+                    )
                 token_type = {
                     "b": TOKEN_TYPE.BINARY,
                     "o": TOKEN_TYPE.OCTAL,
                     "x": TOKEN_TYPE.HEXADECIMAL,
                 }[prefix]
-                return Token(token_type, self.source[start:self.index], start)
+                return Token(token_type, self.source[start : self.index], start)
 
             while self.index < len(self.source) and self.source[self.index].isdigit():
                 self.index += 1
 
-            if (self.index + 1 < len(self.source)
-                    and self.source[self.index] == "."
-                    and self.source[self.index + 1].isdigit()):
+            if (
+                self.index + 1 < len(self.source)
+                and self.source[self.index] == "."
+                and self.source[self.index + 1].isdigit()
+            ):
                 self.index += 1
-                while self.index < len(self.source) and self.source[self.index].isdigit():
+                while (
+                    self.index < len(self.source) and self.source[self.index].isdigit()
+                ):
                     self.index += 1
-                return Token(TOKEN_TYPE.FLOAT, self.source[start:self.index], start)
+                return Token(TOKEN_TYPE.FLOAT, self.source[start : self.index], start)
 
-            return Token(TOKEN_TYPE.INTEGER, self.source[start:self.index], start)
+            return Token(TOKEN_TYPE.INTEGER, self.source[start : self.index], start)
 
         if char == '"':
             self.index += 1
@@ -174,37 +194,51 @@ class Lexer:
                 current = self.source[self.index]
                 if current == '"':
                     self.index += 1
-                    return Token(TOKEN_TYPE.STRING, self.source[start:self.index], start)
+                    return Token(
+                        TOKEN_TYPE.STRING, self.source[start : self.index], start
+                    )
                 if current in "\r\n":
-                    return Token(TOKEN_TYPE.ILLEGAL, self.source[start:self.index], start)
+                    return Token(
+                        TOKEN_TYPE.ILLEGAL, self.source[start : self.index], start
+                    )
                 if current == "\\":
                     self.index += 1
-                    if self.index >= len(self.source) or self.source[self.index] in "\r\n":
-                        return Token(TOKEN_TYPE.ILLEGAL, self.source[start:self.index], start)
+                    if (
+                        self.index >= len(self.source)
+                        or self.source[self.index] in "\r\n"
+                    ):
+                        return Token(
+                            TOKEN_TYPE.ILLEGAL, self.source[start : self.index], start
+                        )
                 self.index += 1
-            return Token(TOKEN_TYPE.ILLEGAL, self.source[start:self.index], start)
+            return Token(TOKEN_TYPE.ILLEGAL, self.source[start : self.index], start)
 
         if char == "'":
             self.index += 1
             if self.index >= len(self.source) or self.source[self.index] in "\r\n'":
                 if self.index < len(self.source) and self.source[self.index] == "'":
                     self.index += 1
-                return Token(TOKEN_TYPE.ILLEGAL, self.source[start:self.index], start)
+                return Token(TOKEN_TYPE.ILLEGAL, self.source[start : self.index], start)
             if self.source[self.index] == "\\":
                 self.index += 1
                 if self.index >= len(self.source) or self.source[self.index] in "\r\n":
-                    return Token(TOKEN_TYPE.ILLEGAL, self.source[start:self.index], start)
+                    return Token(
+                        TOKEN_TYPE.ILLEGAL, self.source[start : self.index], start
+                    )
             self.index += 1
             if self.index >= len(self.source) or self.source[self.index] != "'":
-                while self.index < len(self.source) and self.source[self.index] not in "'\r\n":
+                while (
+                    self.index < len(self.source)
+                    and self.source[self.index] not in "'\r\n"
+                ):
                     self.index += 1
                 if self.index < len(self.source) and self.source[self.index] == "'":
                     self.index += 1
-                return Token(TOKEN_TYPE.ILLEGAL, self.source[start:self.index], start)
+                return Token(TOKEN_TYPE.ILLEGAL, self.source[start : self.index], start)
             self.index += 1
-            return Token(TOKEN_TYPE.CHARACTER, self.source[start:self.index], start)
+            return Token(TOKEN_TYPE.CHARACTER, self.source[start : self.index], start)
 
-        symbol = self.source[self.index:self.index + 2]
+        symbol = self.source[self.index : self.index + 2]
         token_type = _MULTI_CHARACTER_TOKENS.get(symbol)
         if token_type is not None:
             self.index += 2

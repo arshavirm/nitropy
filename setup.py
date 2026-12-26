@@ -3,9 +3,10 @@ from pathlib import Path
 
 from setuptools import setup
 
-
 version_text = Path("nitro_python/__init__.py").read_text(encoding="utf-8")
-version_match = re.search(r'^__version__\s*=\s*["\']([^"\']+)', version_text, re.MULTILINE)
+version_match = re.search(
+    r'^__version__\s*=\s*["\']([^"\']+)', version_text, re.MULTILINE
+)
 if version_match is None:
     raise RuntimeError("nitro_python/__init__.py does not define __version__")
 version = version_match.group(1)
