@@ -30,6 +30,7 @@ from .AST import (
     TypeSpec,
     Block,
     IfStatement,
+    MatchStatement,
     ImportDeclaration,
     MemberAccess,
     ModuleDeclaration,
@@ -103,6 +104,7 @@ class Parser:
         self.index = 0
         self.known_type_names = set(_TYPE_NAMES)
         self._anonymous_type_index = 0
+        self._allow_struct_literals = True
 
     @property
     def current(self) -> Token:
@@ -145,7 +147,12 @@ class Parser:
 
     def _starts_declaration(self) -> bool:
         return (
-            self.current.type == TOKEN_TYPE.CONST
+            self.current.type
+            in {
+                TOKEN_TYPE.CONST,
+                TOKEN_TYPE.VOLATILE,
+                TOKEN_TYPE.ONCE,
+            }
             or self.current.type == TOKEN_TYPE.VOID
             or (
                 self.current.type == TOKEN_TYPE.FUNC
@@ -167,12 +174,28 @@ class Parser:
         if self.current.type != TOKEN_TYPE.FUNC:
             return False
         index = self.index + 1
+        if (
+            index < len(self.tokens)
+            and self.tokens[index].type == TOKEN_TYPE.LESSER_THAN
+        ):
+            depth = 0
+            while index < len(self.tokens):
+                token_type = self.tokens[index].type
+                if token_type == TOKEN_TYPE.LESSER_THAN:
+                    depth += 1
+                elif token_type == TOKEN_TYPE.GREATER_THAN:
+                    depth -= 1
+                    if depth == 0:
+                        index += 1
+                        break
+                index += 1
         if index >= len(self.tokens):
             return False
+        generic_function = self.tokens[self.index + 1].type == TOKEN_TYPE.LESSER_THAN
         return_type = self.tokens[index]
         if return_type.type != TOKEN_TYPE.VOID and not (
             return_type.type == TOKEN_TYPE.ID
-            and return_type.value in self.known_type_names
+            and (generic_function or return_type.value in self.known_type_names)
         ):
             return False
         index += 1
@@ -186,10 +209,61 @@ class Parser:
             and self.tokens[index + 1].type == TOKEN_TYPE.LPAREN
         )
 
+    def _parse_generic_parameters(self) -> tuple[str, ...]:
+        self.expect(TOKEN_TYPE.LESSER_THAN, "'<' before generic parameters")
+        names = []
+        while True:
+            name = self.expect(TOKEN_TYPE.ID, "a generic type parameter")
+            if name.value in names:
+                raise ParseError(f"duplicate generic parameter {name.value!r}", name)
+            names.append(name.value or "")
+            if self.current.type != TOKEN_TYPE.COMMA:
+                break
+            self.advance()
+        self.expect(TOKEN_TYPE.GREATER_THAN, "'>' after generic parameters")
+        if not names:
+            raise ParseError(
+                "a generic declaration needs at least one parameter", self.current
+            )
+        return tuple(names)
+
+    def _parse_type_arguments(self) -> tuple[TypeSpec, ...]:
+        self.expect(TOKEN_TYPE.LESSER_THAN, "'<' before type arguments")
+        arguments = []
+        while True:
+            arguments.append(self.parse_type_spec())
+            if self.current.type != TOKEN_TYPE.COMMA:
+                break
+            self.advance()
+        self.expect(TOKEN_TYPE.GREATER_THAN, "'>' after type arguments")
+        return tuple(arguments)
+
+    def _generic_application_ends_with(self, following: TOKEN_TYPE) -> bool:
+        if self.current.type != TOKEN_TYPE.LESSER_THAN:
+            return False
+        depth = 0
+        index = self.index
+        while index < len(self.tokens):
+            token_type = self.tokens[index].type
+            if token_type == TOKEN_TYPE.LESSER_THAN:
+                depth += 1
+            elif token_type == TOKEN_TYPE.GREATER_THAN:
+                depth -= 1
+                if depth == 0:
+                    return (
+                        index + 1 < len(self.tokens)
+                        and self.tokens[index + 1].type == following
+                    )
+            elif token_type == TOKEN_TYPE.EOF:
+                return False
+            index += 1
+        return False
+
     def _starts_program(self) -> bool:
         return self._starts_declaration() or self.current.type in {
             TOKEN_TYPE.ENTRY,
             TOKEN_TYPE.IF,
+            TOKEN_TYPE.MATCH,
             TOKEN_TYPE.WHILE,
             TOKEN_TYPE.LOOP,
             TOKEN_TYPE.FOR,
@@ -202,6 +276,7 @@ class Parser:
             TOKEN_TYPE.EXPOSE,
             TOKEN_TYPE.FOREIGN,
             TOKEN_TYPE.FUNC,
+            TOKEN_TYPE.INLINE,
             TOKEN_TYPE.RETURN,
             TOKEN_TYPE.STRUCT,
             TOKEN_TYPE.UNION,
@@ -250,6 +325,13 @@ class Parser:
             self.advance()
             if self.current.type == TOKEN_TYPE.MODULE:
                 return self.parse_module(exported=True)
+            if self.current.type == TOKEN_TYPE.INLINE:
+                self.advance()
+                if self.current.type != TOKEN_TYPE.FUNC:
+                    raise ParseError(
+                        "'inline' can only qualify a function", self.current
+                    )
+                return self.parse_function(exported=True, inlined=True)
             if self._starts_declaration():
                 return self.parse_declaration(exported=True)
             if self.current.type == TOKEN_TYPE.FUNC:
@@ -269,8 +351,15 @@ class Parser:
             self.advance()
             external_name = self.expect(TOKEN_TYPE.ID, "an external symbol name")
             local_name = self.expect(TOKEN_TYPE.ID, "a Nitro symbol name")
+            type_arguments = (
+                self._parse_type_arguments()
+                if self.current.type == TOKEN_TYPE.LESSER_THAN
+                else ()
+            )
             self.expect(TOKEN_TYPE.SEMICOLON, "';'")
-            return ExposeDeclaration(external_name.value or "", local_name.value or "")
+            return ExposeDeclaration(
+                external_name.value or "", local_name.value or "", type_arguments
+            )
         if self.current.type == TOKEN_TYPE.FOREIGN:
             self.advance()
             name = self.expect(TOKEN_TYPE.ID, "a foreign symbol name")
@@ -284,6 +373,14 @@ class Parser:
             and self._looks_like_function_declaration()
         ):
             return self.parse_function()
+        if self.current.type == TOKEN_TYPE.INLINE:
+            self.advance()
+            if (
+                self.current.type != TOKEN_TYPE.FUNC
+                or not self._looks_like_function_declaration()
+            ):
+                raise ParseError("'inline' can only qualify a function", self.current)
+            return self.parse_function(inlined=True)
         if self.current.type == TOKEN_TYPE.RETURN:
             self.advance()
             value = (
@@ -304,6 +401,8 @@ class Parser:
             return self.parse_type_declaration()
         if self.current.type == TOKEN_TYPE.IF:
             return self.parse_if_statement()
+        if self.current.type == TOKEN_TYPE.MATCH:
+            return self.parse_match_statement()
         if self.current.type == TOKEN_TYPE.WHILE:
             self.advance()
             condition = self.parse_expression()
@@ -402,53 +501,95 @@ class Parser:
 
     def parse_struct_declaration(self, exported: bool = False) -> StructDeclaration:
         self.expect(TOKEN_TYPE.STRUCT, "'struct'")
+        generic_parameters = (
+            self._parse_generic_parameters()
+            if self.current.type == TOKEN_TYPE.LESSER_THAN
+            else ()
+        )
+        collisions = set(generic_parameters) & self.known_type_names
+        if collisions:
+            conflicting = sorted(collisions)[0]
+            raise ParseError(
+                f"generic parameter conflicts with known type {conflicting!r}",
+                self.current,
+            )
+        self.known_type_names.update(generic_parameters)
         name = None
         if self.current.type == TOKEN_TYPE.ID:
             name = self.advance().value or ""
             if name in self.known_type_names:
                 raise ParseError(f"duplicate type name {name!r}", self.current)
             self.known_type_names.add(name)
+        if generic_parameters and name is None:
+            raise ParseError("a generic struct needs a name", self.current)
         self.expect(TOKEN_TYPE.LBRACE, "'{'")
         fields: list[VariableDeclaration] = []
         nested: list[StructDeclaration | UnionDeclaration | EnumDeclaration] = []
-        while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
-            if self.current.type in {
-                TOKEN_TYPE.STRUCT,
-                TOKEN_TYPE.UNION,
-                TOKEN_TYPE.ENUM,
-            }:
-                nested.append(self.parse_type_declaration())
-            else:
-                fields.append(self.parse_declaration())
-        self.expect(TOKEN_TYPE.RBRACE, "'}'")
-        if self.current.type == TOKEN_TYPE.SEMICOLON:
-            self.advance()
-        return StructDeclaration(name, tuple(fields), tuple(nested), exported)
+        try:
+            while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
+                if self.current.type in {
+                    TOKEN_TYPE.STRUCT,
+                    TOKEN_TYPE.UNION,
+                    TOKEN_TYPE.ENUM,
+                }:
+                    nested.append(self.parse_type_declaration())
+                else:
+                    fields.append(self.parse_declaration())
+            self.expect(TOKEN_TYPE.RBRACE, "'}'")
+            if self.current.type == TOKEN_TYPE.SEMICOLON:
+                self.advance()
+        finally:
+            for parameter in generic_parameters:
+                self.known_type_names.discard(parameter)
+        return StructDeclaration(
+            name, tuple(fields), tuple(nested), exported, generic_parameters
+        )
 
     def parse_union_declaration(self, exported: bool = False) -> UnionDeclaration:
         self.expect(TOKEN_TYPE.UNION, "'union'")
+        generic_parameters = (
+            self._parse_generic_parameters()
+            if self.current.type == TOKEN_TYPE.LESSER_THAN
+            else ()
+        )
+        collisions = set(generic_parameters) & self.known_type_names
+        if collisions:
+            conflicting = sorted(collisions)[0]
+            raise ParseError(
+                f"generic parameter conflicts with known type {conflicting!r}",
+                self.current,
+            )
+        self.known_type_names.update(generic_parameters)
         name = None
         if self.current.type == TOKEN_TYPE.ID:
             name = self.advance().value or ""
             if name in self.known_type_names:
                 raise ParseError(f"duplicate type name {name!r}", self.current)
             self.known_type_names.add(name)
+        if generic_parameters and name is None:
+            raise ParseError("a generic union needs a name", self.current)
         self.expect(TOKEN_TYPE.LBRACE, "'{'")
         fields: list[VariableDeclaration] = []
         nested: list[StructDeclaration | UnionDeclaration | EnumDeclaration] = []
-        while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
-            if self.current.type in {
-                TOKEN_TYPE.STRUCT,
-                TOKEN_TYPE.UNION,
-                TOKEN_TYPE.ENUM,
-            }:
-                nested.append(self.parse_type_declaration())
-            else:
-                fields.append(self.parse_declaration())
-        self.expect(TOKEN_TYPE.RBRACE, "'}'")
-        if self.current.type == TOKEN_TYPE.SEMICOLON:
-            self.advance()
-        return UnionDeclaration(name, tuple(fields), tuple(nested), exported)
+        try:
+            while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
+                if self.current.type in {
+                    TOKEN_TYPE.STRUCT,
+                    TOKEN_TYPE.UNION,
+                    TOKEN_TYPE.ENUM,
+                }:
+                    nested.append(self.parse_type_declaration())
+                else:
+                    fields.append(self.parse_declaration())
+            self.expect(TOKEN_TYPE.RBRACE, "'}'")
+            if self.current.type == TOKEN_TYPE.SEMICOLON:
+                self.advance()
+        finally:
+            for parameter in generic_parameters:
+                self.known_type_names.discard(parameter)
+        return UnionDeclaration(
+            name, tuple(fields), tuple(nested), exported, generic_parameters
+        )
 
     def parse_enum_declaration(self, exported: bool = False) -> EnumDeclaration:
         self.expect(TOKEN_TYPE.ENUM, "'enum'")
@@ -492,6 +633,32 @@ class Parser:
                 break
         return IfStatement(tuple(branches), else_block)
 
+    def parse_match_statement(self) -> MatchStatement:
+        self.expect(TOKEN_TYPE.MATCH, "'match'")
+        value = self.parse_expression(allow_struct_literals=False)
+        self.expect(TOKEN_TYPE.LBRACE, "'{' after the match value")
+
+        cases = []
+        while self.current.type == TOKEN_TYPE.CASE:
+            self.advance()
+            case_value = self.parse_expression(allow_struct_literals=False)
+            cases.append((case_value, self.parse_block()))
+        self.expect(TOKEN_TYPE.RBRACE, "'}' after match cases")
+
+        else_if_branches = []
+        else_block = None
+        while self.current.type == TOKEN_TYPE.ELSE:
+            self.advance()
+            if self.current.type == TOKEN_TYPE.IF:
+                self.advance()
+                condition = self.parse_expression()
+                else_if_branches.append((condition, self.parse_block()))
+            else:
+                else_block = self.parse_block()
+                break
+
+        return MatchStatement(value, tuple(cases), tuple(else_if_branches), else_block)
+
     def parse_declaration(self, exported: bool = False) -> VariableDeclaration:
         type_spec = self.parse_type_spec(allow_qualifiers=True, allow_alignment=True)
         name_token = self.expect(TOKEN_TYPE.ID, "a variable name")
@@ -513,41 +680,85 @@ class Parser:
             type_spec, name_token.value or "", initializer, exported
         )
 
-    def parse_function(self, exported: bool = False) -> FunctionDeclaration:
+    def parse_function(
+        self, exported: bool = False, inlined: bool = False
+    ) -> FunctionDeclaration:
         self.expect(TOKEN_TYPE.FUNC, "'func'")
-        return_type = self.parse_type_spec()
-        name = self.expect(TOKEN_TYPE.ID, "a function name")
-        self.expect(TOKEN_TYPE.LPAREN, "'('")
-        parameters = []
-        if self.current.type != TOKEN_TYPE.RPAREN:
-            while True:
-                parameter_type = self.parse_type_spec()
-                parameter_name = self.expect(TOKEN_TYPE.ID, "a parameter name")
-                parameters.append(
-                    VariableDeclaration(
-                        parameter_type, parameter_name.value or "", None
+        generic_parameters = (
+            self._parse_generic_parameters()
+            if self.current.type == TOKEN_TYPE.LESSER_THAN
+            else ()
+        )
+        collisions = set(generic_parameters) & self.known_type_names
+        if collisions:
+            conflicting = sorted(collisions)[0]
+            raise ParseError(
+                f"generic parameter conflicts with known type {conflicting!r}",
+                self.current,
+            )
+        self.known_type_names.update(generic_parameters)
+        try:
+            return_type = self.parse_type_spec()
+            name = self.expect(TOKEN_TYPE.ID, "a function name")
+            self.expect(TOKEN_TYPE.LPAREN, "'('")
+            parameters = []
+            if self.current.type != TOKEN_TYPE.RPAREN:
+                while True:
+                    parameter_type = self.parse_type_spec()
+                    parameter_name = self.expect(TOKEN_TYPE.ID, "a parameter name")
+                    parameters.append(
+                        VariableDeclaration(
+                            parameter_type, parameter_name.value or "", None
+                        )
                     )
-                )
-                if self.current.type != TOKEN_TYPE.COMMA:
-                    break
-                self.advance()
-        self.expect(TOKEN_TYPE.RPAREN, "')'")
+                    if self.current.type != TOKEN_TYPE.COMMA:
+                        break
+                    self.advance()
+            self.expect(TOKEN_TYPE.RPAREN, "')'")
+            body = self.parse_block()
+        finally:
+            for parameter in generic_parameters:
+                self.known_type_names.discard(parameter)
         return FunctionDeclaration(
             return_type,
             name.value or "",
             tuple(parameters),
-            self.parse_block(),
+            body,
             exported,
+            inlined,
+            generic_parameters,
         )
 
     def parse_type_spec(
         self, allow_qualifiers: bool = False, allow_alignment: bool = False
     ) -> TypeSpec:
-        is_const = self.current.type == TOKEN_TYPE.CONST
-        if is_const and allow_qualifiers:
-            self.advance()
-        elif is_const:
-            raise ParseError("qualifiers are not allowed in a cast type", self.current)
+        is_volatile = False
+        is_once = False
+        is_const = False
+        if self.current.type in {
+            TOKEN_TYPE.VOLATILE,
+            TOKEN_TYPE.ONCE,
+            TOKEN_TYPE.CONST,
+        }:
+            if not allow_qualifiers:
+                raise ParseError(
+                    "qualifiers are not allowed in this type", self.current
+                )
+            if self.current.type == TOKEN_TYPE.VOLATILE:
+                is_volatile = True
+                self.advance()
+            elif self.current.type == TOKEN_TYPE.ONCE:
+                is_once = True
+                self.advance()
+            if self.current.type in {TOKEN_TYPE.VOLATILE, TOKEN_TYPE.ONCE}:
+                raise ParseError(
+                    "'volatile' and 'once' are mutually exclusive", self.current
+                )
+            if self.current.type == TOKEN_TYPE.CONST:
+                is_const = True
+                self.advance()
+            if self.current.type == TOKEN_TYPE.CONST:
+                raise ParseError("'const' may appear only once", self.current)
 
         function_return = None
         function_parameters = ()
@@ -631,6 +842,12 @@ class Parser:
         else:
             raise ParseError("expected a known type", type_token)
 
+        generic_arguments = (
+            self._parse_type_arguments()
+            if self.current.type == TOKEN_TYPE.LESSER_THAN
+            else ()
+        )
+
         pointer_depth = 0
         while self.current.type == TOKEN_TYPE.ASTERISK:
             self.advance()
@@ -659,9 +876,6 @@ class Parser:
                     alignment_token,
                 )
 
-        is_volatile = allow_qualifiers and self.current.type == TOKEN_TYPE.VOLATILE
-        if is_volatile:
-            self.advance()
         return TypeSpec(
             type_name,
             pointer_depth,
@@ -673,10 +887,18 @@ class Parser:
             function_return,
             function_parameters,
             aggregate_definition,
+            is_once,
+            generic_arguments,
         )
 
-    def parse_expression(self) -> Expression:
-        return self.parse_logical_or()
+    def parse_expression(self, allow_struct_literals: bool | None = None) -> Expression:
+        previous = self._allow_struct_literals
+        if allow_struct_literals is not None:
+            self._allow_struct_literals = allow_struct_literals
+        try:
+            return self.parse_logical_or()
+        finally:
+            self._allow_struct_literals = previous
 
     def _parse_binary_level(self, next_level, operators: set[TOKEN_TYPE]) -> Expression:
         expression = next_level()
@@ -751,6 +973,15 @@ class Parser:
             value = UnaryOperation(TOKEN_TYPE.ASTERISK, expression.value)
         return MemberAccess(value, expression.member)
 
+    @staticmethod
+    def _expression_name(expression: Expression) -> str | None:
+        if isinstance(expression, Identifier):
+            return expression.name
+        if isinstance(expression, MemberAccess):
+            parent = Parser._expression_name(expression.value)
+            return f"{parent}.{expression.member}" if parent is not None else None
+        return None
+
     def parse_postfix(self) -> Expression:
         expression = self.parse_primary()
         while True:
@@ -758,19 +989,58 @@ class Parser:
                 self.advance()
                 member = self.expect(TOKEN_TYPE.ID, "a member name")
                 expression = MemberAccess(expression, member.value or "")
+            elif self.current.type == TOKEN_TYPE.LESSER_THAN and (
+                self._generic_application_ends_with(TOKEN_TYPE.LPAREN)
+                or (
+                    self._allow_struct_literals
+                    and self._generic_application_ends_with(TOKEN_TYPE.LBRACE)
+                )
+            ):
+                type_arguments = self._parse_type_arguments()
+                if self.current.type == TOKEN_TYPE.LBRACE:
+                    type_name = self._expression_name(expression)
+                    if type_name is None:
+                        raise ParseError("expected a generic type name", self.current)
+                    self.advance()
+                    values = []
+                    if self.current.type != TOKEN_TYPE.RBRACE:
+                        while True:
+                            values.append(self.parse_expression())
+                            if self.current.type != TOKEN_TYPE.COMMA:
+                                break
+                            self.advance()
+                    self.expect(TOKEN_TYPE.RBRACE, "'}'")
+                    expression = StructLiteral(type_name, tuple(values), type_arguments)
+                else:
+                    self.expect(TOKEN_TYPE.LPAREN, "'('")
+                    arguments = []
+                    if self.current.type != TOKEN_TYPE.RPAREN:
+                        while True:
+                            arguments.append(
+                                self.parse_expression(allow_struct_literals=True)
+                            )
+                            if self.current.type != TOKEN_TYPE.COMMA:
+                                break
+                            self.advance()
+                    self.expect(TOKEN_TYPE.RPAREN, "')'")
+                    expression = Call(expression, tuple(arguments), type_arguments)
             elif self.current.type == TOKEN_TYPE.LPAREN:
                 self.advance()
                 arguments = []
                 if self.current.type != TOKEN_TYPE.RPAREN:
                     while True:
-                        arguments.append(self.parse_expression())
+                        arguments.append(
+                            self.parse_expression(allow_struct_literals=True)
+                        )
                         if self.current.type != TOKEN_TYPE.COMMA:
                             break
                         self.advance()
                 self.expect(TOKEN_TYPE.RPAREN, "')'")
                 expression = Call(expression, tuple(arguments))
-            elif self.current.type == TOKEN_TYPE.LBRACE and isinstance(
-                expression, Identifier
+            elif (
+                self._allow_struct_literals
+                and self.current.type == TOKEN_TYPE.LBRACE
+                and isinstance(expression, Identifier)
             ):
                 self.advance()
                 values = []
@@ -832,7 +1102,7 @@ class Parser:
             return self.parse_array_literal()
         if token.type == TOKEN_TYPE.LPAREN:
             self.advance()
-            expression = self.parse_expression()
+            expression = self.parse_expression(allow_struct_literals=True)
             self.expect(TOKEN_TYPE.RPAREN, "')'")
             return expression
         if token.type == TOKEN_TYPE.EOF:

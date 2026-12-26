@@ -12,11 +12,12 @@ The compiler currently handles core Nitro programs, including:
 - Fixed-width signed and unsigned integers, `f32`, `f64`, `bool`, `void`, `isize`, and `usize` types.
 - Typed variables, arrays, pointers, pointer dereferencing, and address-of expressions.
 - Typed functions, function pointers, calls, and return values.
+- Generic functions, structs, and unions with concrete variants specialized on use.
 - File modules, nested modules, private-by-default symbols, exports, and imports.
 - `expose` and `foreign` declarations for stable external variable and function symbols.
-- `const`, `volatile`, and explicit memory alignment on variables.
+- `const`, `volatile`, `once`, and explicit memory alignment on variables, plus `inline` function optimization requests.
 - Arithmetic, comparison, logical, and bit-shift operators.
-- `if`, `else if`, and `else` branching, `while` and `loop` iteration, and scoped nested blocks.
+- `if`, `else if`, and `else` branching; ordered `match`/`case` selection with fallback branches; `while`, `loop`, and scoped nested blocks.
 - `break` and `continue` control flow inside loops.
 - Equal-size reinterpret casts, including pointer and array types.
 - Single-line (`//`) and multiline (`/* ... */`) comments.

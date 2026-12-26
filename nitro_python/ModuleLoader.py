@@ -11,6 +11,7 @@ from .AST import (
     IfStatement,
     ImportDeclaration,
     LoopStatement,
+    MatchStatement,
     ModuleDeclaration,
     Program,
     WhileStatement,
@@ -36,6 +37,13 @@ def _source_imports(program: Program) -> tuple[ImportDeclaration, ...]:
                 visit(statement.statements)
             elif isinstance(statement, IfStatement):
                 for _, block in statement.branches:
+                    visit(block.statements)
+                if statement.else_block is not None:
+                    visit(statement.else_block.statements)
+            elif isinstance(statement, MatchStatement):
+                for _, block in statement.cases:
+                    visit(block.statements)
+                for _, block in statement.else_if_branches:
                     visit(block.statements)
                 if statement.else_block is not None:
                     visit(statement.else_block.statements)

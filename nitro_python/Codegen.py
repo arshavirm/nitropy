@@ -1,7 +1,7 @@
 import ast as python_ast
 import ctypes
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from pathlib import Path
 
 from llvmlite import ir
@@ -32,6 +32,7 @@ from .AST import (
     IfStatement,
     ImportDeclaration,
     LoopStatement,
+    MatchStatement,
     MemberAccess,
     ModuleDeclaration,
     NullLiteral,
@@ -105,6 +106,9 @@ class _AggregateInfo:
     underlying_spec: TypeSpec | None = None
     building: bool = False
     complete: bool = False
+    generic_parameters: tuple[str, ...] = ()
+    path: tuple[str, ...] = ()
+    generic_arguments: tuple[TypeSpec, ...] = ()
 
 
 class _VolatileLoad(instructions.LoadInstr):
@@ -141,6 +145,9 @@ class CodeGenerator:
         self._string_index = 0
         self._loop_targets: list[tuple[ir.Block, ir.Block]] = []
         self.functions: dict[str, _FunctionSymbol] = {}
+        self.generic_functions: dict[
+            str, tuple[tuple[str, ...], FunctionDeclaration]
+        ] = {}
         self._current_return_type: TypeSpec | None = None
         self._aggregate_infos: dict[str, _AggregateInfo] = {}
         self._inline_aggregate_infos: dict[int, _AggregateInfo] = {}
@@ -185,12 +192,23 @@ class CodeGenerator:
         self._module_imports: dict[tuple[str, ...], list[ImportDeclaration]] = {}
         self._static_globals: set[tuple[str, ...]] = set()
         self._function_symbols: dict[tuple[str, ...], _FunctionSymbol] = {}
+        self.generic_functions = {}
+        self._generic_function_templates: dict[tuple[str, ...], FunctionDeclaration] = (
+            {}
+        )
+        self._generic_function_variants: dict[
+            tuple[tuple[str, ...], tuple[TypeSpec, ...]], _FunctionSymbol
+        ] = {}
+        self._emitted_function_ids: set[int] = set()
         self._foreign_functions: dict[str, tuple[ir.FunctionType, ir.Function]] = {}
         self._exposures: list[tuple[tuple[str, ...], ExposeDeclaration]] = []
         self._foreign_globals: dict[
             str, tuple[ir.Type, int | None, ir.GlobalVariable]
         ] = {}
         self._aggregate_infos = {}
+        self._generic_aggregate_variants: dict[
+            tuple[tuple[str, ...], tuple[TypeSpec, ...]], _AggregateInfo
+        ] = {}
         self._inline_aggregate_infos = {}
         self._aggregate_infos_by_ir_type = {}
         self._enum_values = {}
@@ -207,7 +225,8 @@ class CodeGenerator:
                 (name,), program.statements or program.declarations
             )
         for info in tuple(self._aggregate_infos.values()):
-            self._complete_aggregate(info)
+            if not info.generic_parameters:
+                self._complete_aggregate(info)
 
         for name, program in programs.items():
             root = (name,)
@@ -215,17 +234,34 @@ class CodeGenerator:
                 root, program.statements or program.declarations
             )
 
+        self._validate_inline_recursion()
+
         external_names = set(self._foreign_globals) | set(self._foreign_functions)
         exposed_paths: set[tuple[str, ...]] = set()
         for module_path, exposure in self._exposures:
             symbol_path = (*module_path, exposure.local_name)
-            if symbol_path in exposed_paths:
+            exposed_key = (
+                *symbol_path,
+                *(self._type_key(item) for item in exposure.type_arguments),
+            )
+            if exposed_key in exposed_paths:
                 raise CodegenError(
                     f"symbol {'.'.join(symbol_path)!r} is exposed more than once"
                 )
-            exposed_paths.add(symbol_path)
+            exposed_paths.add(exposed_key)
             symbol = self._global_symbols.get(symbol_path)
             function_symbol = self._function_symbols.get(symbol_path)
+            if exposure.type_arguments:
+                template = self._generic_function_templates.get(symbol_path)
+                if template is None:
+                    raise CodegenError(
+                        f"unknown generic function {'.'.join(symbol_path)!r}"
+                    )
+                function_symbol = self._instantiate_generic_function(
+                    symbol_path, template, exposure.type_arguments
+                )
+            elif symbol_path in self._generic_function_templates:
+                raise CodegenError("exposing a generic function requires a variant")
             if symbol is None and function_symbol is None:
                 raise CodegenError(f"unknown expose target {'.'.join(symbol_path)!r}")
             if exposure.external_name in external_names:
@@ -316,6 +352,7 @@ class CodeGenerator:
                 root = (module_name,)
                 self.variables = self._visible_variables(root)
                 self.functions = self._visible_functions(root)
+                self.generic_functions = self._visible_generic_functions(root)
                 self._emit_module_initializers(
                     root, program.statements or program.declarations
                 )
@@ -324,6 +361,7 @@ class CodeGenerator:
                 root = (module_name,)
                 self.variables = self._visible_variables(root)
                 self.functions = self._visible_functions(root)
+                self.generic_functions = self._visible_generic_functions(root)
                 self._emit_runtime_statements(
                     root, program.statements or program.declarations
                 )
@@ -331,8 +369,10 @@ class CodeGenerator:
             module_name, entry = selected
             self.variables = self._visible_variables((module_name,))
             self.functions = self._visible_functions((module_name,))
+            self.generic_functions = self._visible_generic_functions((module_name,))
             self._emit_statements(entry.statements)
             self.builder.ret_void()
+            self._emit_function_bodies()
         return self.module
 
     def _register_module_contents(
@@ -347,6 +387,7 @@ class CodeGenerator:
                 if (
                     symbol_path in self._global_symbols
                     or symbol_path in self._function_symbols
+                    or symbol_path in self._generic_function_templates
                 ):
                     raise CodegenError(
                         f"duplicate module symbol: {'.'.join(symbol_path)}"
@@ -373,6 +414,7 @@ class CodeGenerator:
                 if (
                     symbol_path in self._global_symbols
                     or symbol_path in self._function_symbols
+                    or symbol_path in self._generic_function_templates
                 ):
                     raise CodegenError(
                         f"duplicate module symbol: {'.'.join(symbol_path)}"
@@ -448,10 +490,14 @@ class CodeGenerator:
                 if (
                     symbol_path in self._global_symbols
                     or symbol_path in self._function_symbols
+                    or symbol_path in self._generic_function_templates
                 ):
                     raise CodegenError(
                         f"duplicate module symbol: {'.'.join(symbol_path)}"
                     )
+                if statement.generic_parameters:
+                    self._generic_function_templates[symbol_path] = statement
+                    continue
                 parameter_types = tuple(
                     parameter.type_spec for parameter in statement.parameters
                 )
@@ -461,6 +507,8 @@ class CodeGenerator:
                 function = ir.Function(
                     self.module, function_type, name=self._mangle(symbol_path)
                 )
+                if statement.inlined:
+                    function.attributes.add("alwaysinline")
                 function.linkage = "linkonce_odr" if statement.exported else "internal"
                 self._function_symbols[symbol_path] = _FunctionSymbol(
                     symbol_path,
@@ -507,14 +555,24 @@ class CodeGenerator:
             kind = "union"
         else:
             kind = "enum"
-        if kind == "enum":
+        generic_parameters = getattr(definition, "generic_parameters", ())
+        if kind == "enum" or generic_parameters:
             llvm_type = None
-            underlying_spec = definition.value_type
+            underlying_spec = definition.value_type if kind == "enum" else None
         else:
             llvm_name = self._mangle((*module_path, name))
             llvm_type = self.module.context.get_identified_type(llvm_name)
             underlying_spec = None
-        info = _AggregateInfo(name, kind, definition, llvm_type, (), underlying_spec)
+        info = _AggregateInfo(
+            name,
+            kind,
+            definition,
+            llvm_type,
+            (),
+            underlying_spec,
+            generic_parameters=generic_parameters,
+            path=(*module_path, name),
+        )
         self._aggregate_infos[name] = info
         if isinstance(definition, (StructDeclaration, UnionDeclaration)):
             for nested in definition.nested_types:
@@ -717,13 +775,29 @@ class CodeGenerator:
         return ir.FunctionType(return_type, parameter_types)
 
     def _emit_function_bodies(self) -> None:
-        for symbol in self._function_symbols.values():
+        while True:
+            pending = [
+                *self._function_symbols.values(),
+                *self._generic_function_variants.values(),
+            ]
+            symbol = next(
+                (
+                    item
+                    for item in pending
+                    if id(item) not in self._emitted_function_ids
+                ),
+                None,
+            )
+            if symbol is None:
+                break
+            self._emitted_function_ids.add(id(symbol))
             if not isinstance(symbol.declaration, FunctionDeclaration):
                 continue
             declaration = symbol.declaration
             self.builder = ir.IRBuilder(symbol.function.append_basic_block("entry"))
             self.variables = self._visible_variables(symbol.path[:-1])
             self.functions = self._visible_functions(symbol.path[:-1])
+            self.generic_functions = self._visible_generic_functions(symbol.path[:-1])
             self._current_return_type = symbol.return_type
             self._scopes.append(set())
             try:
@@ -755,6 +829,164 @@ class CodeGenerator:
             finally:
                 self._scopes.pop()
         self._current_return_type = None
+
+    def _instantiate_generic_function(
+        self,
+        path: tuple[str, ...],
+        template: FunctionDeclaration,
+        arguments: tuple[TypeSpec, ...],
+    ) -> _FunctionSymbol:
+        if len(arguments) != len(template.generic_parameters):
+            raise CodegenError(
+                f"generic function {template.name!r} expects "
+                f"{len(template.generic_parameters)} type argument(s), got {len(arguments)}"
+            )
+        key = (path, arguments)
+        existing = self._generic_function_variants.get(key)
+        if existing is not None:
+            return existing
+        mapping = dict(zip(template.generic_parameters, arguments))
+        specialized = self._substitute_generic(template, mapping)
+        specialized = replace(specialized, generic_parameters=())
+        parameter_types = tuple(item.type_spec for item in specialized.parameters)
+        function_type = self._function_type(specialized.return_type, parameter_types)
+        variant_path = (
+            *path,
+            "variant",
+            *(self._type_key(item) for item in arguments),
+        )
+        function = ir.Function(
+            self.module,
+            function_type,
+            name=self._mangle(variant_path),
+        )
+        function.linkage = "linkonce_odr" if template.exported else "internal"
+        if template.inlined:
+            function.attributes.add("alwaysinline")
+        symbol = _FunctionSymbol(
+            path,
+            specialized,
+            function,
+            specialized.return_type,
+            parameter_types,
+        )
+        self._generic_function_variants[key] = symbol
+        return symbol
+
+    def _visible_generic_functions(
+        self, context: tuple[str, ...]
+    ) -> dict[str, tuple[tuple[str, ...], FunctionDeclaration]]:
+        visible: dict[str, tuple[tuple[str, ...], FunctionDeclaration]] = {}
+
+        def bind(name, path, declaration):
+            existing = visible.get(name)
+            if existing is not None and existing[0] != path:
+                raise CodegenError(f"ambiguous imported or module function: {name}")
+            visible[name] = (path, declaration)
+
+        for path, declaration in self._generic_function_templates.items():
+            owner = path[:-1]
+            if path[0] != context[0]:
+                continue
+            if owner == context or (
+                len(owner) < len(context) and context[: len(owner)] == owner
+            ):
+                bind(path[-1], path, declaration)
+            elif owner[: len(context)] == context:
+                bind(".".join(path[len(context) :]), path, declaration)
+
+        for depth in range(1, len(context) + 1):
+            for imported in self._module_imports.get(context[:depth], ()):
+                target = imported.path
+                for path, declaration in self._generic_function_templates.items():
+                    if path[: len(target)] != target:
+                        continue
+                    if not self._is_generic_function_exported(path):
+                        continue
+                    if path == target:
+                        bind(target[-1], path, declaration)
+                        continue
+                    if len(target) == 1:
+                        qualified = target[0] + "." + ".".join(path[1:])
+                    else:
+                        qualified = target[-1] + "." + ".".join(path[len(target) :])
+                    bind(qualified, path, declaration)
+        return visible
+
+    def _is_generic_function_exported(self, path: tuple[str, ...]) -> bool:
+        declaration = self._generic_function_templates[path]
+        if not declaration.exported:
+            return False
+        for length in range(2, len(path)):
+            module = self._module_infos.get(path[:length])
+            if module is None or not module.exported:
+                return False
+        return True
+
+    def _validate_inline_recursion(self) -> None:
+        graph: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
+        declarations = {
+            path: symbol.declaration
+            for path, symbol in self._function_symbols.items()
+            if isinstance(symbol.declaration, FunctionDeclaration)
+        }
+        declarations.update(self._generic_function_templates)
+
+        def calls_in(value):
+            if isinstance(value, Call):
+                yield value
+            if isinstance(value, (tuple, list)):
+                for item in value:
+                    yield from calls_in(item)
+            elif is_dataclass(value):
+                for item in fields(value):
+                    yield from calls_in(getattr(value, item.name))
+
+        for path, declaration in declarations.items():
+            graph[path] = set()
+            context = path[:-1]
+            visible = self._visible_functions(context)
+            generic_visible = self._visible_generic_functions(context)
+            for call in calls_in(declaration.body):
+                name = self._expression_name(call.callee)
+                if name is None:
+                    continue
+                if call.type_arguments:
+                    target = generic_visible.get(name)
+                    if target is not None:
+                        graph[path].add(target[0])
+                else:
+                    target = visible.get(name)
+                    if target is not None and isinstance(
+                        target.declaration, FunctionDeclaration
+                    ):
+                        graph[path].add(target.path)
+
+        for path, declaration in declarations.items():
+            if not declaration.inlined:
+                continue
+            pending = list(graph.get(path, ()))
+            visited: set[tuple[str, ...]] = set()
+            while pending:
+                target = pending.pop()
+                if target == path:
+                    raise CodegenError(
+                        f"inline function {declaration.name!r} cannot be recursive"
+                    )
+                if target in visited:
+                    continue
+                visited.add(target)
+                pending.extend(graph.get(target, ()))
+
+    def _load_variable(self, slot: ir.Value, spec: TypeSpec) -> ir.Value:
+        if spec.is_volatile:
+            value = _VolatileLoad(self.builder.block, slot, align=spec.alignment)
+            self.builder._insert(value)
+            return value
+        value = self.builder.load(slot, align=spec.alignment)
+        if spec.is_once:
+            value.set_metadata("invariant.load", self.module.add_metadata([]))
+        return value
 
     def _visible_functions(
         self, context: tuple[str, ...]
@@ -837,6 +1069,8 @@ class CodeGenerator:
             spec.function_return,
             spec.function_parameters,
             spec.aggregate_definition,
+            spec.is_once,
+            spec.generic_arguments,
         )
 
     def _is_exported_to_other_file(self, path: tuple[str, ...]) -> bool:
@@ -933,6 +1167,7 @@ class CodeGenerator:
     ) -> None:
         self.variables = self._visible_variables(module_path)
         self.functions = self._visible_functions(module_path)
+        self.generic_functions = self._visible_generic_functions(module_path)
         for statement in statements:
             if isinstance(statement, VariableDeclaration):
                 symbol_path = (*module_path, statement.name)
@@ -980,15 +1215,19 @@ class CodeGenerator:
                 )
                 self.variables = self._visible_variables(module_path)
                 self.functions = self._visible_functions(module_path)
+                self.generic_functions = self._visible_generic_functions(module_path)
 
     def _emit_runtime_statements(
         self, module_path: tuple[str, ...], statements: tuple[Statement, ...]
     ) -> None:
         self.variables = self._visible_variables(module_path)
         self.functions = self._visible_functions(module_path)
+        self.generic_functions = self._visible_generic_functions(module_path)
         for statement in statements:
             if isinstance(statement, IfStatement):
                 self._emit_if(statement)
+            elif isinstance(statement, MatchStatement):
+                self._emit_match(statement)
             elif isinstance(statement, WhileStatement):
                 self._emit_while(statement)
             elif isinstance(statement, ForStatement):
@@ -1013,6 +1252,7 @@ class CodeGenerator:
                 )
                 self.variables = self._visible_variables(module_path)
                 self.functions = self._visible_functions(module_path)
+                self.generic_functions = self._visible_generic_functions(module_path)
             elif isinstance(
                 statement,
                 (
@@ -1164,6 +1404,8 @@ class CodeGenerator:
                     self._emit_declaration(statement)
                 elif isinstance(statement, IfStatement):
                     self._emit_if(statement)
+                elif isinstance(statement, MatchStatement):
+                    self._emit_match(statement)
                 elif isinstance(statement, WhileStatement):
                     self._emit_while(statement)
                 elif isinstance(statement, ForStatement):
@@ -1209,8 +1451,8 @@ class CodeGenerator:
                 statement.value,
                 self._value_type(return_spec),
                 unsigned=return_spec.name.startswith("u")
-                or return_spec.name == "usize",
-                expected_name=return_spec.name,
+                or return_spec.name in {"usize", "bool"},
+                expected_name=self._type_name(return_spec),
             )
         )
 
@@ -1257,6 +1499,117 @@ class CodeGenerator:
             if not else_terminated:
                 self.builder.branch(merge_block)
                 all_branches_terminate = False
+
+        self.builder.position_at_end(merge_block)
+        if statement.else_block is not None and all_branches_terminate:
+            self.builder.unreachable()
+
+    def _emit_match(self, statement: MatchStatement) -> None:
+        value_info = self._infer_expression_type(statement.value)
+        if value_info is None:
+            raise CodegenError("match value must have a known type")
+        value_type, value_name = value_info
+        if not isinstance(
+            value_type,
+            (ir.IntType, ir.FloatType, ir.DoubleType, ir.PointerType),
+        ):
+            raise CodegenError(
+                "match value must be an integer, float, bool, or pointer"
+            )
+
+        unsigned = bool(
+            value_name and (value_name.startswith("u") or value_name == "usize")
+        )
+        value, _ = self._emit_expression(
+            statement.value, value_type, value_name, unsigned
+        )
+
+        function = self.builder.function
+        merge_block = function.append_basic_block("match.end")
+        condition_block = self.builder.block
+        all_branches_terminate = True
+
+        for index, (case_expression, body) in enumerate(statement.cases):
+            self.builder.position_at_end(condition_block)
+            case_info = self._infer_expression_type(case_expression)
+            if case_info is not None:
+                case_type, case_name = case_info
+                null_pointer_case = isinstance(
+                    case_expression, NullLiteral
+                ) and isinstance(value_type, ir.PointerType)
+                if not null_pointer_case and (
+                    case_type != value_type or case_name != value_name
+                ):
+                    raise CodegenError(
+                        f"match case type {case_name or case_type} does not match "
+                        f"match value type {value_name or value_type}"
+                    )
+
+            case_value, _ = self._emit_expression(
+                case_expression, value_type, value_name, unsigned
+            )
+            if isinstance(value_type, (ir.FloatType, ir.DoubleType)):
+                matches = self.builder.fcmp_ordered("==", value, case_value)
+            else:
+                matches = self.builder.icmp_unsigned("==", value, case_value)
+
+            has_following = (
+                index + 1 < len(statement.cases)
+                or bool(statement.else_if_branches)
+                or statement.else_block is not None
+            )
+            case_block = function.append_basic_block("match.case")
+            next_block = (
+                function.append_basic_block("match.next")
+                if has_following
+                else merge_block
+            )
+            self.builder.cbranch(matches, case_block, next_block)
+
+            self.builder.position_at_end(case_block)
+            self._emit_block(body)
+            if not self.builder.block.is_terminated:
+                self.builder.branch(merge_block)
+                all_branches_terminate = False
+            condition_block = next_block
+
+        for index, (condition, body) in enumerate(statement.else_if_branches):
+            self.builder.position_at_end(condition_block)
+            condition_info = self._infer_expression_type(condition)
+            if (
+                condition_info is None
+                or condition_info[0] != ir.IntType(1)
+                or condition_info[1] != "bool"
+            ):
+                raise CodegenError("match else-if conditions must evaluate to bool")
+            condition_value, _ = self._emit_expression(condition)
+            has_following = (
+                index + 1 < len(statement.else_if_branches)
+                or statement.else_block is not None
+            )
+            body_block = function.append_basic_block("match.else_if")
+            next_block = (
+                function.append_basic_block("match.next")
+                if has_following
+                else merge_block
+            )
+            self.builder.cbranch(condition_value, body_block, next_block)
+
+            self.builder.position_at_end(body_block)
+            self._emit_block(body)
+            if not self.builder.block.is_terminated:
+                self.builder.branch(merge_block)
+                all_branches_terminate = False
+            condition_block = next_block
+
+        if statement.else_block is not None:
+            self.builder.position_at_end(condition_block)
+            self._emit_block(statement.else_block)
+            if not self.builder.block.is_terminated:
+                self.builder.branch(merge_block)
+                all_branches_terminate = False
+        else:
+            all_branches_terminate = False
 
         self.builder.position_at_end(merge_block)
         if statement.else_block is not None and all_branches_terminate:
@@ -1386,11 +1739,7 @@ class CodeGenerator:
                 raise CodegenError(
                     f"unsupported assignment operator: {assignment.operator.value}"
                 )
-            if is_volatile:
-                left = _VolatileLoad(self.builder.block, slot)
-                self.builder._insert(left)
-            else:
-                left = self.builder.load(slot)
+            left = self._load_variable(slot, spec)
             right = self._emit_for_type(
                 assignment.value,
                 value_type,
@@ -1455,6 +1804,8 @@ class CodeGenerator:
                     pointer_spec.function_return,
                     pointer_spec.function_parameters,
                     pointer_spec.aggregate_definition,
+                    False,
+                    pointer_spec.generic_arguments,
                 )
             else:
                 pointer_name = pointer_info[1] if pointer_info is not None else None
@@ -1545,6 +1896,8 @@ class CodeGenerator:
                     spec.function_return,
                     spec.function_parameters,
                     spec.aggregate_definition,
+                    spec.is_once,
+                    spec.generic_arguments,
                 )
             elif (
                 isinstance(declaration.initializer, TextLiteral)
@@ -1561,6 +1914,8 @@ class CodeGenerator:
                     spec.function_return,
                     spec.function_parameters,
                     spec.aggregate_definition,
+                    spec.is_once,
+                    spec.generic_arguments,
                 )
             else:
                 raise CodegenError(
@@ -1662,9 +2017,20 @@ class CodeGenerator:
         if initializer is None:
             values: tuple[Expression, ...] = ()
         elif isinstance(initializer, StructLiteral):
-            if initializer.type_name and initializer.type_name != info.name:
+            generic_name = info.name.split("<", 1)[0]
+            if initializer.type_name and initializer.type_name not in {
+                info.name,
+                generic_name,
+            }:
                 raise CodegenError(
                     f"cannot initialize {info.name!r} with {initializer.type_name!r}"
+                )
+            if (
+                initializer.type_arguments
+                and initializer.type_arguments != info.generic_arguments
+            ):
+                raise CodegenError(
+                    f"cannot initialize {info.name!r} with a different generic variant"
                 )
             values = initializer.values
         elif isinstance(initializer, ArrayLiteral):
@@ -1747,10 +2113,107 @@ class CodeGenerator:
     def _aggregate_info_for_spec(self, spec: TypeSpec) -> _AggregateInfo | None:
         if spec.aggregate_definition is not None:
             return self._inline_aggregate_info(spec.aggregate_definition)
-        return self._aggregate_infos.get(spec.name)
+        info = self._aggregate_infos.get(spec.name)
+        if info is None:
+            return None
+        if info.generic_parameters:
+            return self._instantiate_generic_aggregate(info, spec.generic_arguments)
+        if spec.generic_arguments:
+            raise CodegenError(f"type {spec.name!r} is not generic")
+        return info
+
+    def _instantiate_generic_aggregate(
+        self, template: _AggregateInfo, arguments: tuple[TypeSpec, ...]
+    ) -> _AggregateInfo:
+        if len(arguments) != len(template.generic_parameters):
+            raise CodegenError(
+                f"generic type {template.name!r} expects "
+                f"{len(template.generic_parameters)} type argument(s), got {len(arguments)}"
+            )
+        key = (template.path, arguments)
+        existing = self._generic_aggregate_variants.get(key)
+        if existing is not None:
+            return existing
+        mapping = dict(zip(template.generic_parameters, arguments))
+        definition = self._substitute_generic(template.definition, mapping)
+        variant_types = tuple(self._type_key(arg) for arg in arguments)
+        variant_name = f"{template.name}<{','.join(variant_types)}>"
+        variant_path = (*template.path, "variant", *variant_types)
+        if isinstance(definition, StructDeclaration):
+            definition = replace(definition, name=variant_name, generic_parameters=())
+        elif isinstance(definition, UnionDeclaration):
+            definition = replace(definition, name=variant_name, generic_parameters=())
+        llvm_type = self.module.context.get_identified_type(self._mangle(variant_path))
+        variant = _AggregateInfo(
+            variant_name,
+            template.kind,
+            definition,
+            llvm_type,
+            path=variant_path,
+            generic_arguments=arguments,
+        )
+        self._generic_aggregate_variants[key] = variant
+        self._complete_aggregate(variant)
+        return variant
 
     def _aggregate_info_for_type(self, value_type: ir.Type) -> _AggregateInfo | None:
         return self._aggregate_infos_by_ir_type.get(id(value_type))
+
+    def _type_key(self, spec: TypeSpec) -> str:
+        if spec.is_function:
+            parameters = ",".join(
+                self._type_key(item) for item in spec.function_parameters
+            )
+            result = f"func_{self._type_key(spec.function_return)}_{parameters}"
+        else:
+            result = spec.name
+        if spec.generic_arguments:
+            result += "_g_" + "_".join(
+                f"{len(self._type_key(item))}{self._type_key(item)}"
+                for item in spec.generic_arguments
+            )
+        if spec.pointer_depth:
+            result += f"_p{spec.pointer_depth}"
+        if spec.is_array:
+            result += f"_a{spec.array_size or 0}"
+        return result
+
+    def _substitute_generic(self, value, mapping: dict[str, TypeSpec]):
+        if isinstance(value, TypeSpec):
+            replacement = mapping.get(value.name)
+            if replacement is not None and not value.generic_arguments:
+                if value.is_array and replacement.is_array:
+                    raise CodegenError(
+                        "a generic type cannot add an array layer to an array type"
+                    )
+                return replace(
+                    replacement,
+                    pointer_depth=replacement.pointer_depth + value.pointer_depth,
+                    is_array=value.is_array or replacement.is_array,
+                    array_size=(
+                        value.array_size if value.is_array else replacement.array_size
+                    ),
+                    is_const=value.is_const or replacement.is_const,
+                    is_volatile=value.is_volatile or replacement.is_volatile,
+                    is_once=value.is_once or replacement.is_once,
+                    alignment=value.alignment or replacement.alignment,
+                )
+            changes = {
+                item.name: self._substitute_generic(getattr(value, item.name), mapping)
+                for item in fields(value)
+            }
+            return replace(value, **changes)
+        if isinstance(value, tuple):
+            return tuple(self._substitute_generic(item, mapping) for item in value)
+        if isinstance(value, list):
+            return [self._substitute_generic(item, mapping) for item in value]
+        if is_dataclass(value):
+            changes = {
+                item.name: self._substitute_generic(getattr(value, item.name), mapping)
+                for item in fields(value)
+            }
+            return replace(value, **changes)
+        return value
 
     def _value_type(self, spec: TypeSpec) -> ir.Type:
         if spec.is_function:
@@ -1810,7 +2273,19 @@ class CodeGenerator:
         if aggregate_info is not None and aggregate_info.kind == "enum":
             underlying_name = self._type_name(aggregate_info.underlying_spec)
             return f"{underlying_name}{'*' * spec.pointer_depth}"
-        return f"{spec.name}{'*' * spec.pointer_depth}"
+        generic = (
+            "<"
+            + ", ".join(self._type_name(item) for item in spec.generic_arguments)
+            + ">"
+            if spec.generic_arguments
+            else ""
+        )
+        array = (
+            f"[{spec.array_size if spec.array_size is not None else ''}]"
+            if spec.is_array
+            else ""
+        )
+        return f"{spec.name}{generic}{'*' * spec.pointer_depth}{array}"
 
     @staticmethod
     def _expression_name(expression: Expression) -> str | None:
@@ -2150,6 +2625,25 @@ class CodeGenerator:
         if isinstance(expression, Identifier):
             item = self.variables.get(expression.name)
             return item[3] if item is not None else None
+        if isinstance(expression, Call):
+            name = self._expression_name(expression.callee)
+            if expression.type_arguments:
+                generic = self.generic_functions.get(name)
+                if generic is None:
+                    return None
+                path, template = generic
+                return self._instantiate_generic_function(
+                    path, template, expression.type_arguments
+                ).return_type
+            symbol = self.functions.get(name)
+            if symbol is not None:
+                return symbol.return_type
+            variable = self.variables.get(name)
+            return (
+                variable[3].function_return
+                if variable and variable[3].is_function
+                else None
+            )
         if (
             isinstance(expression, UnaryOperation)
             and expression.operator == TOKEN_TYPE.ASTERISK
@@ -2167,6 +2661,8 @@ class CodeGenerator:
                     pointer_spec.function_return,
                     pointer_spec.function_parameters,
                     pointer_spec.aggregate_definition,
+                    False,
+                    pointer_spec.generic_arguments,
                 )
             pointer_info = self._infer_expression_type(expression.operand)
             pointer_name = pointer_info[1] if pointer_info is not None else None
@@ -2191,6 +2687,8 @@ class CodeGenerator:
                 value_spec.function_return,
                 value_spec.function_parameters,
                 value_spec.aggregate_definition,
+                False,
+                value_spec.generic_arguments,
             )
         if isinstance(expression, MemberAccess):
             parent_spec = self._expression_spec(expression.value)
@@ -2215,17 +2713,25 @@ class CodeGenerator:
         if isinstance(expression, Call):
             name = self._expression_name(expression.callee)
             symbol = self.functions.get(name)
+            if expression.type_arguments:
+                generic = self.generic_functions.get(name)
+                if generic is None:
+                    raise CodegenError(f"unknown generic function: {name}")
+                path, template = generic
+                symbol = self._instantiate_generic_function(
+                    path, template, expression.type_arguments
+                )
             if symbol is not None:
                 spec = symbol.return_type
                 if spec.name == "void" and not spec.pointer_depth:
                     return None
-                return self._value_type(spec), spec.name
+                return self._value_type(spec), self._type_name(spec)
             variable = self.variables.get(name)
             if variable is not None and variable[3].is_function:
                 spec = variable[3].function_return
                 if spec.name == "void" and not spec.pointer_depth:
                     return None
-                return self._value_type(spec), spec.name
+                return self._value_type(spec), self._type_name(spec)
             return None
         if isinstance(expression, (NumberLiteral, TextLiteral)):
             if (
@@ -2239,13 +2745,23 @@ class CodeGenerator:
         if isinstance(expression, NullLiteral):
             return ir.IntType(8).as_pointer(), None
         if isinstance(expression, StructLiteral):
-            info = self._aggregate_infos.get(expression.type_name or "")
+            info = self._aggregate_info_for_spec(
+                TypeSpec(
+                    expression.type_name or "",
+                    generic_arguments=expression.type_arguments,
+                )
+            )
             if info is None:
                 raise CodegenError(
                     f"unknown struct type in initializer: {expression.type_name!r}"
                 )
             self._complete_aggregate(info)
-            return info.llvm_type, info.name
+            return info.llvm_type, self._type_name(
+                TypeSpec(
+                    expression.type_name or "",
+                    generic_arguments=expression.type_arguments,
+                )
+            )
         if isinstance(expression, (Identifier, MemberAccess)):
             name = self._expression_name(expression)
             enum_value = self._enum_values.get(name)
@@ -2548,10 +3064,15 @@ class CodeGenerator:
             )
             return (value, False)
         if isinstance(expression, StructLiteral):
-            info = self._aggregate_infos.get(expression.type_name or "")
-            if info is None or info.kind != "struct":
+            info = self._aggregate_info_for_spec(
+                TypeSpec(
+                    expression.type_name or "",
+                    generic_arguments=expression.type_arguments,
+                )
+            )
+            if info is None or info.kind not in {"struct", "union"}:
                 raise CodegenError(
-                    f"unknown struct type in initializer: {expression.type_name!r}"
+                    f"unknown aggregate type in initializer: {expression.type_name!r}"
                 )
             self._complete_aggregate(info)
             temporary = self.builder.alloca(info.llvm_type, name="struct.init")
@@ -2594,11 +3115,7 @@ class CodeGenerator:
                 self._validate_value_type(
                     self._type_name(spec), value_type, expected_name, expected_type
                 )
-            if is_volatile:
-                value = _VolatileLoad(self.builder.block, slot)
-                self.builder._insert(value)
-            else:
-                value = self.builder.load(slot)
+            value = self._load_variable(slot, spec)
             if expected_type is not None:
                 value = self._coerce(
                     value, expected_type, self._type_name(spec), expected_name
@@ -2645,11 +3162,7 @@ class CodeGenerator:
                     raise CodegenError(
                         "array values can only be used in array casts or initializers"
                     )
-                if is_volatile:
-                    value = _VolatileLoad(self.builder.block, slot)
-                    self.builder._insert(value)
-                else:
-                    value = self.builder.load(slot)
+                value = self._load_variable(slot, spec)
                 if expected_type is not None:
                     self._validate_value_type(
                         self._type_name(spec), value_type, expected_name, expected_type
@@ -2811,6 +3324,14 @@ class CodeGenerator:
     def _emit_call(self, expression: Call, allow_void: bool = False) -> ir.Value | None:
         name = self._expression_name(expression.callee)
         symbol = self.functions.get(name)
+        if expression.type_arguments:
+            generic = self.generic_functions.get(name)
+            if generic is None:
+                raise CodegenError(f"unknown generic function: {name}")
+            path, template = generic
+            symbol = self._instantiate_generic_function(
+                path, template, expression.type_arguments
+            )
         if symbol is not None:
             function_value = symbol.function
             return_spec = symbol.return_type
@@ -2824,11 +3345,7 @@ class CodeGenerator:
             ):
                 raise CodegenError(f"unknown function or function pointer: {name}")
             pointer, _, is_volatile, spec = variable
-            if is_volatile:
-                function_value = _VolatileLoad(self.builder.block, pointer)
-                self.builder._insert(function_value)
-            else:
-                function_value = self.builder.load(pointer)
+            function_value = self._load_variable(pointer, spec)
             return_spec = spec.function_return
             parameter_specs = spec.function_parameters
 
@@ -2841,8 +3358,9 @@ class CodeGenerator:
             self._emit_for_type(
                 value,
                 self._value_type(parameter),
-                unsigned=parameter.name.startswith("u") or parameter.name == "usize",
-                expected_name=parameter.name,
+                unsigned=parameter.name.startswith("u")
+                or parameter.name in {"usize", "bool"},
+                expected_name=self._type_name(parameter),
             )
             for value, parameter in zip(expression.arguments, parameter_specs)
         ]

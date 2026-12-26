@@ -82,6 +82,7 @@ class TOKEN_TYPE(Enum):
     MATCH = "MATCH"
     CASE = "CASE"
     FUNC = "FUNC"
+    INLINE = "INLINE"
     RETURN = "RETURN"
     STRUCT = "STRUCT"
     ENUM = "ENUM"

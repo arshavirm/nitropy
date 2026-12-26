@@ -44,6 +44,7 @@ class MemberAccess:
 class StructLiteral:
     type_name: str | None
     values: tuple["Expression", ...]
+    type_arguments: tuple["TypeSpec", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,7 @@ class Cast:
 class Call:
     callee: "Expression"
     arguments: tuple["Expression", ...]
+    type_arguments: tuple["TypeSpec", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,8 @@ class TypeSpec:
     aggregate_definition: (
         "StructDeclaration | UnionDeclaration | EnumDeclaration | None"
     ) = None
+    is_once: bool = False
+    generic_arguments: tuple["TypeSpec", ...] = ()
 
     @property
     def is_function(self) -> bool:
@@ -134,6 +138,7 @@ class StructDeclaration:
         "StructDeclaration | UnionDeclaration | EnumDeclaration", ...
     ] = ()
     exported: bool = False
+    generic_parameters: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -144,6 +149,7 @@ class UnionDeclaration:
         "StructDeclaration | UnionDeclaration | EnumDeclaration", ...
     ] = ()
     exported: bool = False
+    generic_parameters: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -164,6 +170,7 @@ class EnumDeclaration:
 class ExposeDeclaration:
     external_name: str
     local_name: str
+    type_arguments: tuple[TypeSpec, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -180,6 +187,8 @@ class FunctionDeclaration:
     parameters: tuple[VariableDeclaration, ...]
     body: "Block"
     exported: bool = False
+    inlined: bool = False
+    generic_parameters: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -202,6 +211,14 @@ class Assignment:
 @dataclass(frozen=True)
 class IfStatement:
     branches: tuple[tuple[Expression, "Block"], ...]
+    else_block: "Block | None" = None
+
+
+@dataclass(frozen=True)
+class MatchStatement:
+    value: Expression
+    cases: tuple[tuple[Expression, "Block"], ...]
+    else_if_branches: tuple[tuple[Expression, "Block"], ...] = ()
     else_block: "Block | None" = None
 
 
@@ -254,6 +271,7 @@ class ModuleDeclaration:
 Statement = (
     VariableDeclaration
     | IfStatement
+    | MatchStatement
     | WhileStatement
     | ForStatement
     | LoopStatement
