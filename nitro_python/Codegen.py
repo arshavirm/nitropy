@@ -24,6 +24,7 @@ from .AST import (
     ExposeDeclaration,
     Expression,
     ExpressionStatement,
+    EnumDeclaration,
     ForeignDeclaration,
     ForStatement,
     FunctionDeclaration,
@@ -38,11 +39,14 @@ from .AST import (
     Program,
     ReturnStatement,
     Statement,
+    StructDeclaration,
+    StructLiteral,
     TextLiteral,
     TypeSpec,
     UnaryOperation,
     VariableDeclaration,
     WhileStatement,
+    UnionDeclaration,
 )
 from .Lexer import Lexer
 from .Parser import Parser
@@ -91,6 +95,18 @@ class _FunctionSymbol:
     parameter_types: tuple[TypeSpec, ...]
 
 
+@dataclass
+class _AggregateInfo:
+    name: str
+    kind: str
+    definition: StructDeclaration | UnionDeclaration | EnumDeclaration
+    llvm_type: ir.Type | None = None
+    fields: tuple[tuple[VariableDeclaration, ir.Type], ...] = ()
+    underlying_spec: TypeSpec | None = None
+    building: bool = False
+    complete: bool = False
+
+
 class _VolatileLoad(instructions.LoadInstr):
     def descr(self, buf):
         (ptr,) = self.operands
@@ -126,6 +142,11 @@ class CodeGenerator:
         self._loop_targets: list[tuple[ir.Block, ir.Block]] = []
         self.functions: dict[str, _FunctionSymbol] = {}
         self._current_return_type: TypeSpec | None = None
+        self._aggregate_infos: dict[str, _AggregateInfo] = {}
+        self._inline_aggregate_infos: dict[int, _AggregateInfo] = {}
+        self._aggregate_infos_by_ir_type: dict[int, _AggregateInfo] = {}
+        self._enum_values: dict[str, tuple[ir.Constant, str]] = {}
+        self._anonymous_llvm_type_index = 0
 
     def generate(
         self, node: Expression | Program, entry_name: str | None = None
@@ -169,12 +190,27 @@ class CodeGenerator:
         self._foreign_globals: dict[
             str, tuple[ir.Type, int | None, ir.GlobalVariable]
         ] = {}
+        self._aggregate_infos = {}
+        self._inline_aggregate_infos = {}
+        self._aggregate_infos_by_ir_type = {}
+        self._enum_values = {}
+        self._anonymous_llvm_type_index = 0
 
         for name, program in programs.items():
             if _MODULE_NAME.fullmatch(name) is None:
                 raise CodegenError(f"invalid module name: {name!r}")
             root = (name,)
             self._module_infos[root] = _ModuleInfo(root, True)
+
+        for name, program in programs.items():
+            self._register_aggregate_declarations(
+                (name,), program.statements or program.declarations
+            )
+        for info in tuple(self._aggregate_infos.values()):
+            self._complete_aggregate(info)
+
+        for name, program in programs.items():
+            root = (name,)
             self._register_module_contents(
                 root, program.statements or program.declarations
             )
@@ -442,6 +478,232 @@ class CodeGenerator:
                 )
                 self._register_module_contents(child_path, statement.statements)
 
+    def _register_aggregate_declarations(
+        self, module_path: tuple[str, ...], statements: tuple[Statement, ...]
+    ) -> None:
+        for statement in statements:
+            if isinstance(statement, ModuleDeclaration):
+                self._register_aggregate_declarations(
+                    (*module_path, statement.name), statement.statements
+                )
+            elif isinstance(
+                statement, (StructDeclaration, UnionDeclaration, EnumDeclaration)
+            ):
+                self._register_named_aggregate(module_path, statement)
+
+    def _register_named_aggregate(
+        self,
+        module_path: tuple[str, ...],
+        definition: StructDeclaration | UnionDeclaration | EnumDeclaration,
+    ) -> None:
+        if definition.name is None:
+            return
+        name = definition.name
+        if name in self._aggregate_infos:
+            raise CodegenError(f"duplicate type name: {name}")
+        if isinstance(definition, StructDeclaration):
+            kind = "struct"
+        elif isinstance(definition, UnionDeclaration):
+            kind = "union"
+        else:
+            kind = "enum"
+        if kind == "enum":
+            llvm_type = None
+            underlying_spec = definition.value_type
+        else:
+            llvm_name = self._mangle((*module_path, name))
+            llvm_type = self.module.context.get_identified_type(llvm_name)
+            underlying_spec = None
+        info = _AggregateInfo(name, kind, definition, llvm_type, (), underlying_spec)
+        self._aggregate_infos[name] = info
+        if isinstance(definition, (StructDeclaration, UnionDeclaration)):
+            for nested in definition.nested_types:
+                self._register_named_aggregate(module_path, nested)
+
+    def _inline_aggregate_info(
+        self,
+        definition: StructDeclaration | UnionDeclaration | EnumDeclaration,
+    ) -> _AggregateInfo:
+        key = id(definition)
+        existing = self._inline_aggregate_infos.get(key)
+        if existing is not None:
+            self._complete_aggregate(existing)
+            return existing
+        self._anonymous_llvm_type_index += 1
+        name = f"__nitro_inline_{self._anonymous_llvm_type_index}"
+        if isinstance(definition, StructDeclaration):
+            kind = "struct"
+        elif isinstance(definition, UnionDeclaration):
+            kind = "union"
+        else:
+            kind = "enum"
+        if kind == "enum":
+            llvm_type = None
+            underlying_spec = definition.value_type
+        else:
+            llvm_type = self.module.context.get_identified_type(name)
+            underlying_spec = None
+        info = _AggregateInfo(name, kind, definition, llvm_type, (), underlying_spec)
+        self._inline_aggregate_infos[key] = info
+        if isinstance(definition, (StructDeclaration, UnionDeclaration)):
+            for nested in definition.nested_types:
+                self._register_named_aggregate((name,), nested)
+        self._complete_aggregate(info)
+        return info
+
+    def _complete_aggregate(self, info: _AggregateInfo) -> None:
+        if info.complete:
+            return
+        if info.building:
+            raise CodegenError(f"aggregate type {info.name!r} contains itself by value")
+        info.building = True
+        try:
+            if isinstance(info.definition, EnumDeclaration):
+                value_type = self._value_type(info.definition.value_type)
+                if not isinstance(value_type, ir.IntType) or value_type.width == 1:
+                    raise CodegenError("enum value types must be integer types")
+                info.llvm_type = value_type
+                seen_members: set[str] = set()
+                for member in info.definition.members:
+                    if member.name in seen_members:
+                        raise CodegenError(f"duplicate enum member: {member.name}")
+                    seen_members.add(member.name)
+                    value = self._enum_integer_value(member.value)
+                    constant = self._integer_constant(
+                        value,
+                        value_type,
+                        info.definition.value_type.name.startswith("u")
+                        or info.definition.value_type.name == "usize",
+                        str(value),
+                    )
+                    self._enum_values[f"{info.name}.{member.name}"] = (
+                        constant,
+                        info.definition.value_type.name,
+                    )
+            else:
+                fields = info.definition.fields
+                field_names: set[str] = set()
+                field_values: list[tuple[VariableDeclaration, ir.Type]] = []
+                for field in fields:
+                    if field.name in field_names:
+                        raise CodegenError(
+                            f"duplicate field {field.name!r} in type {info.name!r}"
+                        )
+                    field_names.add(field.name)
+                    field_info = self._aggregate_info_for_spec(field.type_spec)
+                    if (
+                        field_info is not None
+                        and field_info.building
+                        and field.type_spec.pointer_depth == 0
+                    ):
+                        raise CodegenError(
+                            f"aggregate type {info.name!r} contains recursive field "
+                            f"{field.name!r} by value"
+                        )
+                    field_type = self._value_type(field.type_spec)
+                    if (
+                        field.type_spec.name == "void"
+                        and not field.type_spec.pointer_depth
+                    ):
+                        raise CodegenError("a field cannot have type void")
+                    field_values.append((field, field_type))
+                info.fields = tuple(field_values)
+                if not isinstance(info.llvm_type, ir.IdentifiedStructType):
+                    raise CodegenError(f"invalid aggregate type {info.name!r}")
+                if info.kind == "struct":
+                    info.llvm_type.set_body(
+                        *(field_type for _, field_type in field_values)
+                    )
+                else:
+                    if not field_values:
+                        raise CodegenError("a union must contain at least one field")
+                    layouts = [
+                        self._type_layout(field_type) for _, field_type in field_values
+                    ]
+                    max_size = max(size for size, _ in layouts)
+                    max_alignment = max(alignment for _, alignment in layouts)
+                    align_index = max(
+                        range(len(layouts)), key=lambda index: layouts[index][1]
+                    )
+                    align_type = field_values[align_index][1]
+                    align_size = layouts[align_index][0]
+                    union_size = self._round_up(max_size, max_alignment)
+                    padding = union_size - align_size
+                    body = [align_type]
+                    if padding:
+                        body.append(ir.ArrayType(ir.IntType(8), padding))
+                    info.llvm_type.set_body(*body)
+            info.complete = True
+            if info.llvm_type is not None and info.kind != "enum":
+                self._aggregate_infos_by_ir_type[id(info.llvm_type)] = info
+        finally:
+            info.building = False
+
+    @staticmethod
+    def _round_up(size: int, alignment: int) -> int:
+        return (size + alignment - 1) // alignment * alignment
+
+    def _type_layout(self, value_type: ir.Type) -> tuple[int, int]:
+        if isinstance(value_type, ir.IntType):
+            size = max(1, (value_type.width + 7) // 8)
+            return size, min(16, 1 << (size - 1).bit_length())
+        if isinstance(value_type, ir.FloatType):
+            return 4, 4
+        if isinstance(value_type, ir.DoubleType):
+            return 8, 8
+        if isinstance(value_type, ir.PointerType):
+            size = ctypes.sizeof(ctypes.c_void_p)
+            return size, size
+        if isinstance(value_type, ir.ArrayType):
+            size, alignment = self._type_layout(value_type.element)
+            stride = self._round_up(size, alignment)
+            return stride * value_type.count, alignment
+        if isinstance(value_type, ir.IdentifiedStructType):
+            info = self._aggregate_infos_by_ir_type.get(id(value_type))
+            if info is None or info.kind == "enum":
+                raise CodegenError(f"cannot determine layout for {value_type}")
+            if info.kind == "union":
+                layouts = [
+                    self._type_layout(field_type) for _, field_type in info.fields
+                ]
+                alignment = max(item[1] for item in layouts)
+                return (
+                    self._round_up(max(item[0] for item in layouts), alignment),
+                    alignment,
+                )
+            size = 0
+            alignment = 1
+            for _, field_type in info.fields:
+                field_size, field_alignment = self._type_layout(field_type)
+                size = self._round_up(size, field_alignment) + field_size
+                alignment = max(alignment, field_alignment)
+            return self._round_up(size, alignment), alignment
+        if isinstance(value_type, ir.LiteralStructType):
+            size = 0
+            alignment = 1
+            for field_type in value_type.elements:
+                field_size, field_alignment = self._type_layout(field_type)
+                size = self._round_up(size, field_alignment) + field_size
+                alignment = max(alignment, field_alignment)
+            return self._round_up(size, alignment), alignment
+        raise CodegenError(f"cannot determine layout for {value_type}")
+
+    def _enum_integer_value(self, expression: Expression) -> int:
+        if isinstance(expression, NumberLiteral):
+            value = self._integer_literal_value(expression)
+            if value is not None:
+                return value
+        if isinstance(expression, UnaryOperation) and isinstance(
+            expression.operand, NumberLiteral
+        ):
+            value = self._integer_literal_value(expression.operand)
+            if value is not None and expression.operator in {
+                TOKEN_TYPE.PLUS,
+                TOKEN_TYPE.MINUS,
+            }:
+                return value if expression.operator == TOKEN_TYPE.PLUS else -value
+        raise CodegenError("enum members require an integer literal value")
+
     @staticmethod
     def _mangle(path: tuple[str, ...]) -> str:
         return "__nitro_" + "_".join(f"{len(part)}{part}" for part in path)
@@ -572,6 +834,9 @@ class CodeGenerator:
             spec.is_const,
             spec.is_volatile,
             spec.alignment,
+            spec.function_return,
+            spec.function_parameters,
+            spec.aggregate_definition,
         )
 
     def _is_exported_to_other_file(self, path: tuple[str, ...]) -> bool:
@@ -672,9 +937,21 @@ class CodeGenerator:
             if isinstance(statement, VariableDeclaration):
                 symbol_path = (*module_path, statement.name)
                 symbol = self._global_symbols[symbol_path]
-                if statement.initializer is None or symbol_path in self._static_globals:
+                aggregate_info = self._aggregate_info_for_spec(symbol.spec)
+                is_record = aggregate_info is not None and aggregate_info.kind in {
+                    "struct",
+                    "union",
+                }
+                if symbol_path in self._static_globals or (
+                    statement.initializer is None and not is_record
+                ):
                     continue
                 spec = symbol.spec
+                if is_record:
+                    self._initialize_aggregate(
+                        symbol.pointer, aggregate_info, statement.initializer
+                    )
+                    continue
                 if spec.is_array:
                     self._initialize_array(
                         symbol.pointer, symbol.value_type, spec, statement.initializer
@@ -751,8 +1028,49 @@ class CodeGenerator:
     def _constant_initializer(
         self, expression: Expression | None, value_type: ir.Type, spec: TypeSpec
     ) -> ir.Constant | None:
+        aggregate_info = self._aggregate_info_for_type(value_type)
+        if aggregate_info is not None:
+            if aggregate_info.kind == "union":
+                return ir.Constant(value_type, None) if expression is None else None
+            if isinstance(expression, StructLiteral):
+                if expression.type_name and expression.type_name != aggregate_info.name:
+                    raise CodegenError(
+                        f"cannot initialize {aggregate_info.name!r} with {expression.type_name!r}"
+                    )
+                expressions = expression.values
+            elif isinstance(expression, ArrayLiteral):
+                expressions = expression.elements
+            elif expression is None:
+                expressions = ()
+            else:
+                return None
+            if len(expressions) > len(aggregate_info.fields):
+                raise CodegenError(
+                    f"too many values for struct {aggregate_info.name!r}"
+                )
+            values: list[ir.Constant] = []
+            for index, (field, field_type) in enumerate(aggregate_info.fields):
+                field_expression = (
+                    expressions[index]
+                    if index < len(expressions)
+                    else field.initializer
+                )
+                if field_expression is None:
+                    values.append(ir.Constant(field_type, None))
+                    continue
+                constant = self._constant_initializer(
+                    field_expression, field_type, field.type_spec
+                )
+                if constant is None:
+                    return None
+                values.append(constant)
+            return ir.Constant(value_type, values)
         if expression is None:
             return ir.Constant(value_type, None)
+        enum_name = self._expression_name(expression)
+        if enum_name in self._enum_values:
+            constant, _ = self._enum_values[enum_name]
+            return constant if constant.type == value_type else None
         if isinstance(expression, NumberLiteral):
             if isinstance(value_type, (ir.FloatType, ir.DoubleType)):
                 if expression.token_type == TOKEN_TYPE.FLOAT:
@@ -1032,14 +1350,19 @@ class CodeGenerator:
             self.variables = previous_variables
 
     def _emit_assignment(self, assignment: Assignment) -> None:
-        try:
-            slot, value_type, is_volatile, spec = self.variables[assignment.target]
-        except KeyError as error:
+        target = assignment.target
+        if isinstance(target, str):
+            target = Identifier(target)
+        lvalue = self._resolve_lvalue(target)
+        if lvalue is None:
             raise CodegenError(
-                f"unknown assignment target: {assignment.target}"
-            ) from error
+                f"unknown assignment target: {self._expression_name(target)}"
+            )
+        slot, value_type, is_volatile, spec = lvalue
         if spec.is_const:
-            raise CodegenError(f"cannot assign to const variable {assignment.target!r}")
+            raise CodegenError(
+                f"cannot assign to const variable {self._expression_name(target)!r}"
+            )
         if isinstance(value_type, ir.ArrayType):
             raise CodegenError("cannot assign to an array")
 
@@ -1101,6 +1424,51 @@ class CodeGenerator:
         else:
             self.builder.store(value, slot, align=spec.alignment)
 
+    def _resolve_lvalue(
+        self, expression: Expression
+    ) -> tuple[ir.Value, ir.Type, bool, TypeSpec] | None:
+        if isinstance(expression, Identifier):
+            return self.variables.get(expression.name)
+        if not isinstance(expression, MemberAccess):
+            return None
+
+        parent = self._resolve_lvalue(expression.value)
+        if parent is not None:
+            parent_slot, _, _, parent_spec = parent
+            aggregate_info = self._aggregate_info_for_spec(parent_spec)
+            if aggregate_info is not None and aggregate_info.kind in {
+                "struct",
+                "union",
+            }:
+                for index, (field, field_type) in enumerate(aggregate_info.fields):
+                    if field.name != expression.member:
+                        continue
+                    if aggregate_info.kind == "struct":
+                        field_slot = self.builder.gep(
+                            parent_slot,
+                            [
+                                ir.Constant(ir.IntType(32), 0),
+                                ir.Constant(ir.IntType(32), index),
+                            ],
+                            inbounds=True,
+                        )
+                    else:
+                        field_slot = self.builder.bitcast(
+                            parent_slot, field_type.as_pointer()
+                        )
+                    return (
+                        field_slot,
+                        field_type,
+                        field.type_spec.is_volatile,
+                        field.type_spec,
+                    )
+                raise CodegenError(
+                    f"type {aggregate_info.name!r} has no field {expression.member!r}"
+                )
+
+        full_name = self._expression_name(expression)
+        return self.variables.get(full_name) if full_name is not None else None
+
     def _emit_loop_control(
         self, statement: BreakStatement | ContinueStatement, is_break: bool
     ) -> None:
@@ -1133,6 +1501,9 @@ class CodeGenerator:
                     spec.is_const,
                     spec.is_volatile,
                     spec.alignment,
+                    spec.function_return,
+                    spec.function_parameters,
+                    spec.aggregate_definition,
                 )
             elif (
                 isinstance(declaration.initializer, TextLiteral)
@@ -1146,6 +1517,9 @@ class CodeGenerator:
                     spec.is_const,
                     spec.is_volatile,
                     spec.alignment,
+                    spec.function_return,
+                    spec.function_parameters,
+                    spec.aggregate_definition,
                 )
             else:
                 raise CodegenError(
@@ -1160,6 +1534,15 @@ class CodeGenerator:
         self._scopes[-1].add(declaration.name)
 
         initializer = declaration.initializer
+        aggregate_info = self._aggregate_info_for_spec(spec)
+        if (
+            aggregate_info is not None
+            and aggregate_info.kind in {"struct", "union"}
+            and not spec.pointer_depth
+            and not spec.is_array
+        ):
+            self._initialize_aggregate(slot, aggregate_info, initializer)
+            return
         if initializer is None:
             return
         if spec.is_array:
@@ -1229,6 +1612,105 @@ class CodeGenerator:
             else:
                 self.builder.store(value, address)
 
+    def _initialize_aggregate(
+        self,
+        slot: ir.Value,
+        info: _AggregateInfo,
+        initializer: Expression | None,
+    ) -> None:
+        if initializer is None:
+            values: tuple[Expression, ...] = ()
+        elif isinstance(initializer, StructLiteral):
+            if initializer.type_name and initializer.type_name != info.name:
+                raise CodegenError(
+                    f"cannot initialize {info.name!r} with {initializer.type_name!r}"
+                )
+            values = initializer.values
+        elif isinstance(initializer, ArrayLiteral):
+            values = initializer.elements
+        else:
+            value, _ = self._emit_expression(initializer)
+            if value.type != info.llvm_type:
+                raise CodegenError(
+                    f"cannot initialize aggregate {info.name!r} with {value.type}"
+                )
+            self.builder.store(value, slot)
+            return
+
+        self.builder.store(ir.Constant(info.llvm_type, None), slot)
+        if info.kind == "union":
+            if len(values) > 1:
+                raise CodegenError("a union initializer accepts at most one value")
+            field, field_type = info.fields[0]
+            field_expression = values[0] if values else field.initializer
+            if field_expression is None:
+                return
+            field_slot = self.builder.bitcast(slot, field_type.as_pointer())
+            self._initialize_aggregate_field(
+                field_slot, field, field_type, field_expression
+            )
+            return
+
+        if len(values) > len(info.fields):
+            raise CodegenError(f"too many values for struct {info.name!r}")
+        for index, (field, field_type) in enumerate(info.fields):
+            field_expression = (
+                values[index] if index < len(values) else field.initializer
+            )
+            field_slot = self.builder.gep(
+                slot,
+                [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), index)],
+                inbounds=True,
+            )
+            self._initialize_aggregate_field(
+                field_slot, field, field_type, field_expression
+            )
+
+    def _initialize_aggregate_field(
+        self,
+        slot: ir.Value,
+        field: VariableDeclaration,
+        value_type: ir.Type,
+        expression: Expression | None,
+    ) -> None:
+        nested = self._aggregate_info_for_spec(field.type_spec)
+        if (
+            nested is not None
+            and nested.kind in {"struct", "union"}
+            and not field.type_spec.pointer_depth
+            and not field.type_spec.is_array
+        ):
+            self._initialize_aggregate(slot, nested, expression)
+            return
+        if expression is None:
+            return
+        if isinstance(value_type, ir.ArrayType):
+            self._initialize_array(slot, value_type, field.type_spec, expression)
+            return
+        value = self._emit_for_type(
+            expression,
+            value_type,
+            unsigned=field.type_spec.name.startswith("u")
+            or field.type_spec.name in {"usize", "bool"},
+            expected_name=self._type_name(field.type_spec),
+        )
+        if field.type_spec.is_volatile:
+            self.builder._insert(
+                _VolatileStore(
+                    self.builder.block, value, slot, field.type_spec.alignment
+                )
+            )
+        else:
+            self.builder.store(value, slot, align=field.type_spec.alignment)
+
+    def _aggregate_info_for_spec(self, spec: TypeSpec) -> _AggregateInfo | None:
+        if spec.aggregate_definition is not None:
+            return self._inline_aggregate_info(spec.aggregate_definition)
+        return self._aggregate_infos.get(spec.name)
+
+    def _aggregate_info_for_type(self, value_type: ir.Type) -> _AggregateInfo | None:
+        return self._aggregate_infos_by_ir_type.get(id(value_type))
+
     def _value_type(self, spec: TypeSpec) -> ir.Type:
         if spec.is_function:
             function_type = self._function_type(
@@ -1237,6 +1719,20 @@ class CodeGenerator:
             value_type: ir.Type = function_type.as_pointer()
             for _ in range(spec.pointer_depth):
                 value_type = value_type.as_pointer()
+            return value_type
+        aggregate_info = self._aggregate_info_for_spec(spec)
+        if aggregate_info is not None:
+            if not aggregate_info.building:
+                self._complete_aggregate(aggregate_info)
+            if aggregate_info.llvm_type is None:
+                raise CodegenError(f"type {spec.name!r} has no value representation")
+            value_type = aggregate_info.llvm_type
+            for _ in range(spec.pointer_depth):
+                value_type = value_type.as_pointer()
+            if spec.is_array:
+                if spec.array_size is None:
+                    raise CodegenError("array size could not be inferred")
+                value_type = ir.ArrayType(value_type, spec.array_size)
             return value_type
         base_types: dict[str, ir.Type] = {
             "i8": ir.IntType(8),
@@ -1268,8 +1764,11 @@ class CodeGenerator:
             value_type = ir.ArrayType(value_type, spec.array_size)
         return value_type
 
-    @staticmethod
-    def _type_name(spec: TypeSpec) -> str:
+    def _type_name(self, spec: TypeSpec) -> str:
+        aggregate_info = self._aggregate_info_for_spec(spec)
+        if aggregate_info is not None and aggregate_info.kind == "enum":
+            underlying_name = self._type_name(aggregate_info.underlying_spec)
+            return f"{underlying_name}{'*' * spec.pointer_depth}"
         return f"{spec.name}{'*' * spec.pointer_depth}"
 
     @staticmethod
@@ -1361,6 +1860,11 @@ class CodeGenerator:
     ) -> ir.Value:
         if isinstance(expected, ir.ArrayType):
             raise CodegenError("array values must be initialized with a string or list")
+        aggregate_info = self._aggregate_info_for_type(expected)
+        if aggregate_info is not None:
+            temporary = self.builder.alloca(expected, name="aggregate.init")
+            self._initialize_aggregate(temporary, aggregate_info, expression)
+            return self.builder.load(temporary)
         if expected_name == "bool":
             is_bool_expression = isinstance(expression, (BooleanLiteral, Identifier))
             is_bool_expression |= (
@@ -1601,6 +2105,23 @@ class CodeGenerator:
             ) or self._expression_is_float(expression.right)
         return False
 
+    def _expression_spec(self, expression: Expression) -> TypeSpec | None:
+        if isinstance(expression, Identifier):
+            item = self.variables.get(expression.name)
+            return item[3] if item is not None else None
+        if isinstance(expression, MemberAccess):
+            parent_spec = self._expression_spec(expression.value)
+            if parent_spec is not None:
+                info = self._aggregate_info_for_spec(parent_spec)
+                if info is not None and info.kind in {"struct", "union"}:
+                    for field, _ in info.fields:
+                        if field.name == expression.member:
+                            return field.type_spec
+            full_name = self._expression_name(expression)
+            item = self.variables.get(full_name) if full_name is not None else None
+            return item[3] if item is not None else None
+        return None
+
     def _infer_expression_type(
         self, expression: Expression
     ) -> tuple[ir.Type, str | None] | None:
@@ -1630,11 +2151,26 @@ class CodeGenerator:
             return ir.IntType(1), "bool"
         if isinstance(expression, NullLiteral):
             return ir.IntType(8).as_pointer(), None
+        if isinstance(expression, StructLiteral):
+            info = self._aggregate_infos.get(expression.type_name or "")
+            if info is None:
+                raise CodegenError(
+                    f"unknown struct type in initializer: {expression.type_name!r}"
+                )
+            self._complete_aggregate(info)
+            return info.llvm_type, info.name
         if isinstance(expression, (Identifier, MemberAccess)):
             name = self._expression_name(expression)
+            enum_value = self._enum_values.get(name)
+            if enum_value is not None:
+                return enum_value[0].type, enum_value[1]
             function_symbol = self.functions.get(name)
             if function_symbol is not None:
                 return function_symbol.function.function_type.as_pointer(), "func"
+            if isinstance(expression, MemberAccess):
+                member_spec = self._expression_spec(expression)
+                if member_spec is not None:
+                    return self._value_type(member_spec), self._type_name(member_spec)
             try:
                 _, value_type, _, spec = self.variables[name]
             except KeyError as error:
@@ -1645,14 +2181,12 @@ class CodeGenerator:
         if isinstance(expression, AddressOf) and isinstance(
             expression.operand, (Identifier, MemberAccess)
         ):
-            name = self._expression_name(expression.operand)
-            try:
-                _, value_type, _, spec = self.variables[name]
-            except KeyError as error:
+            spec = self._expression_spec(expression.operand)
+            if spec is None:
                 raise CodegenError(
-                    f"unknown variable or module member: {name}"
-                ) from error
-            return value_type.as_pointer(), f"{self._type_name(spec)}*"
+                    f"unknown variable or field: {self._expression_name(expression.operand)}"
+                )
+            return self._value_type(spec).as_pointer(), f"{self._type_name(spec)}*"
         if (
             isinstance(expression, AddressOf)
             and isinstance(expression.operand, UnaryOperation)
@@ -1926,6 +2460,16 @@ class CodeGenerator:
                 else ir.Constant(ir.IntType(8).as_pointer(), None)
             )
             return (value, False)
+        if isinstance(expression, StructLiteral):
+            info = self._aggregate_infos.get(expression.type_name or "")
+            if info is None or info.kind != "struct":
+                raise CodegenError(
+                    f"unknown struct type in initializer: {expression.type_name!r}"
+                )
+            self._complete_aggregate(info)
+            temporary = self.builder.alloca(info.llvm_type, name="struct.init")
+            self._initialize_aggregate(temporary, info, expression)
+            return self.builder.load(temporary), False
         if isinstance(expression, Cast):
             value, is_float = self._emit_cast(expression)
             if expected_type is not None and value.type != expected_type:
@@ -1935,6 +2479,14 @@ class CodeGenerator:
             return value, is_float
         if isinstance(expression, (Identifier, MemberAccess)):
             name = self._expression_name(expression)
+            enum_value = self._enum_values.get(name)
+            if enum_value is not None:
+                value = enum_value[0]
+                if expected_type is not None and value.type != expected_type:
+                    value = self._coerce(
+                        value, expected_type, enum_value[1], expected_name
+                    )
+                return value, False
             function_symbol = self.functions.get(name)
             if function_symbol is not None:
                 value = function_symbol.function
@@ -1943,12 +2495,10 @@ class CodeGenerator:
                         value, expected_type, expected_name=expected_name
                     )
                 return value, False
-            try:
-                slot, value_type, is_volatile, spec = self.variables[name]
-            except KeyError as error:
-                raise CodegenError(
-                    f"unknown variable or module member: {name}"
-                ) from error
+            lvalue = self._resolve_lvalue(expression)
+            if lvalue is None:
+                raise CodegenError(f"unknown variable or module member: {name}")
+            slot, value_type, is_volatile, spec = lvalue
             if isinstance(value_type, ir.ArrayType):
                 raise CodegenError(
                     "array values can only be used in array casts or initializers"
@@ -1987,13 +2537,12 @@ class CodeGenerator:
                 raise CodegenError(
                     "address-of requires a variable or dereferenced pointer"
                 )
-            name = self._expression_name(expression.operand)
-            try:
-                slot, _, _, _ = self.variables[name]
-            except KeyError as error:
+            lvalue = self._resolve_lvalue(expression.operand)
+            if lvalue is None:
                 raise CodegenError(
-                    f"unknown variable or module member: {name}"
-                ) from error
+                    f"unknown variable or field: {self._expression_name(expression.operand)}"
+                )
+            slot, _, _, _ = lvalue
             return (
                 (self._coerce(slot, expected_type, expected_name=expected_name), False)
                 if expected_type

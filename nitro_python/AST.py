@@ -41,6 +41,12 @@ class MemberAccess:
 
 
 @dataclass(frozen=True)
+class StructLiteral:
+    type_name: str | None
+    values: tuple["Expression", ...]
+
+
+@dataclass(frozen=True)
 class AddressOf:
     operand: "Expression"
 
@@ -82,6 +88,7 @@ Expression = (
     | NullLiteral
     | Identifier
     | MemberAccess
+    | StructLiteral
     | AddressOf
     | Cast
     | ArrayLiteral
@@ -102,6 +109,9 @@ class TypeSpec:
     alignment: int | None = None
     function_return: "TypeSpec | None" = None
     function_parameters: tuple["TypeSpec", ...] = ()
+    aggregate_definition: (
+        "StructDeclaration | UnionDeclaration | EnumDeclaration | None"
+    ) = None
 
     @property
     def is_function(self) -> bool:
@@ -113,6 +123,40 @@ class VariableDeclaration:
     type_spec: TypeSpec
     name: str
     initializer: Expression | None
+    exported: bool = False
+
+
+@dataclass(frozen=True)
+class StructDeclaration:
+    name: str | None
+    fields: tuple[VariableDeclaration, ...]
+    nested_types: tuple[
+        "StructDeclaration | UnionDeclaration | EnumDeclaration", ...
+    ] = ()
+    exported: bool = False
+
+
+@dataclass(frozen=True)
+class UnionDeclaration:
+    name: str | None
+    fields: tuple[VariableDeclaration, ...]
+    nested_types: tuple[
+        "StructDeclaration | UnionDeclaration | EnumDeclaration", ...
+    ] = ()
+    exported: bool = False
+
+
+@dataclass(frozen=True)
+class EnumMember:
+    name: str
+    value: Expression
+
+
+@dataclass(frozen=True)
+class EnumDeclaration:
+    name: str | None
+    value_type: TypeSpec
+    members: tuple[EnumMember, ...]
     exported: bool = False
 
 
@@ -150,7 +194,7 @@ class ExpressionStatement:
 
 @dataclass(frozen=True)
 class Assignment:
-    target: str
+    target: str | Expression
     operator: TOKEN_TYPE
     value: Expression
 
@@ -218,6 +262,9 @@ Statement = (
     | BlockStatement
     | ImportDeclaration
     | ModuleDeclaration
+    | StructDeclaration
+    | UnionDeclaration
+    | EnumDeclaration
     | ExposeDeclaration
     | ForeignDeclaration
     | FunctionDeclaration

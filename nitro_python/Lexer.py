@@ -68,6 +68,9 @@ _VALUE_KEYWORDS = {
     "foreign": TOKEN_TYPE.FOREIGN,
     "func": TOKEN_TYPE.FUNC,
     "return": TOKEN_TYPE.RETURN,
+    "struct": TOKEN_TYPE.STRUCT,
+    "union": TOKEN_TYPE.UNION,
+    "enum": TOKEN_TYPE.ENUM,
 }
 
 

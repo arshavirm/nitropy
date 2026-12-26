@@ -22,6 +22,10 @@ from .AST import (
     NumberLiteral,
     Program,
     ReturnStatement,
+    EnumDeclaration,
+    EnumMember,
+    StructDeclaration,
+    StructLiteral,
     TextLiteral,
     TypeSpec,
     Block,
@@ -32,6 +36,7 @@ from .AST import (
     UnaryOperation,
     VariableDeclaration,
     WhileStatement,
+    UnionDeclaration,
 )
 from .Token import TOKEN_TYPE, Token
 
@@ -96,6 +101,8 @@ class Parser:
     def __init__(self, tokens: list[Token]) -> None:
         self.tokens = tokens
         self.index = 0
+        self.known_type_names = set(_TYPE_NAMES)
+        self._anonymous_type_index = 0
 
     @property
     def current(self) -> Token:
@@ -145,7 +152,14 @@ class Parser:
                 and not self._looks_like_function_declaration()
             )
             or (
-                self.current.type == TOKEN_TYPE.ID and self.current.value in _TYPE_NAMES
+                self.current.type == TOKEN_TYPE.INTEGER
+                and self.current.value in {"8", "16", "32", "64", "128"}
+                and self.index + 1 < len(self.tokens)
+                and self.tokens[self.index + 1].type == TOKEN_TYPE.ID
+            )
+            or (
+                self.current.type == TOKEN_TYPE.ID
+                and self.current.value in self.known_type_names
             )
         )
 
@@ -157,7 +171,8 @@ class Parser:
             return False
         return_type = self.tokens[index]
         if return_type.type != TOKEN_TYPE.VOID and not (
-            return_type.type == TOKEN_TYPE.ID and return_type.value in _TYPE_NAMES
+            return_type.type == TOKEN_TYPE.ID
+            and return_type.value in self.known_type_names
         ):
             return False
         index += 1
@@ -188,7 +203,25 @@ class Parser:
             TOKEN_TYPE.FOREIGN,
             TOKEN_TYPE.FUNC,
             TOKEN_TYPE.RETURN,
+            TOKEN_TYPE.STRUCT,
+            TOKEN_TYPE.UNION,
+            TOKEN_TYPE.ENUM,
         }
+
+    def _starts_anonymous_type_declaration(self) -> bool:
+        if self.current.type in {TOKEN_TYPE.STRUCT, TOKEN_TYPE.UNION}:
+            return (
+                self.index + 1 < len(self.tokens)
+                and self.tokens[self.index + 1].type == TOKEN_TYPE.LBRACE
+            )
+        if self.current.type == TOKEN_TYPE.ENUM and self.index + 2 < len(self.tokens):
+            underlying = self.tokens[self.index + 1]
+            return (
+                underlying.type == TOKEN_TYPE.ID
+                and underlying.value in self.known_type_names
+                and self.tokens[self.index + 2].type == TOKEN_TYPE.LBRACE
+            )
+        return False
 
     def parse_entry(self) -> EntryPoint:
         self.expect(TOKEN_TYPE.ENTRY, "'entry'")
@@ -221,6 +254,14 @@ class Parser:
                 return self.parse_declaration(exported=True)
             if self.current.type == TOKEN_TYPE.FUNC:
                 return self.parse_function(exported=True)
+            if self._starts_anonymous_type_declaration():
+                return self.parse_declaration(exported=True)
+            if self.current.type in {
+                TOKEN_TYPE.STRUCT,
+                TOKEN_TYPE.UNION,
+                TOKEN_TYPE.ENUM,
+            }:
+                return self.parse_type_declaration(exported=True)
             raise ParseError(
                 "expected a declaration or module after 'export'", self.current
             )
@@ -257,6 +298,10 @@ class Parser:
             return self.parse_import()
         if self.current.type == TOKEN_TYPE.MODULE:
             return self.parse_module()
+        if self._starts_anonymous_type_declaration():
+            return self.parse_declaration()
+        if self.current.type in {TOKEN_TYPE.STRUCT, TOKEN_TYPE.UNION, TOKEN_TYPE.ENUM}:
+            return self.parse_type_declaration()
         if self.current.type == TOKEN_TYPE.IF:
             return self.parse_if_statement()
         if self.current.type == TOKEN_TYPE.WHILE:
@@ -279,10 +324,7 @@ class Parser:
         if self._starts_declaration():
             return self.parse_declaration()
         if self.current.type == TOKEN_TYPE.ID:
-            if (
-                self.index + 1 < len(self.tokens)
-                and self.tokens[self.index + 1].type in _ASSIGNMENT_OPERATORS
-            ):
+            if self._assignment_operator_after_target():
                 return self.parse_assignment_statement(semicolon=True)
             expression = self.parse_expression()
             self.expect(TOKEN_TYPE.SEMICOLON, "';'")
@@ -312,14 +354,31 @@ class Parser:
         return ForStatement(initializer, condition, increment, self.parse_statement())
 
     def parse_assignment_statement(self, semicolon: bool) -> Assignment:
-        target = self.expect(TOKEN_TYPE.ID, "an assignment target")
+        target = self.parse_postfix()
+        if not isinstance(target, (Identifier, MemberAccess)):
+            raise ParseError(
+                "expected a variable or field assignment target", self.current
+            )
         if self.current.type not in _ASSIGNMENT_OPERATORS:
             raise ParseError("expected an assignment operator", self.current)
         operator = self.advance().type
-        assignment = Assignment(target.value or "", operator, self.parse_expression())
+        assignment = Assignment(target, operator, self.parse_expression())
         if semicolon:
             self.expect(TOKEN_TYPE.SEMICOLON, "';'")
         return assignment
+
+    def _assignment_operator_after_target(self) -> bool:
+        index = self.index + 1
+        while (
+            index + 1 < len(self.tokens)
+            and self.tokens[index].type == TOKEN_TYPE.PERIOD
+            and self.tokens[index + 1].type == TOKEN_TYPE.ID
+        ):
+            index += 2
+        return (
+            index < len(self.tokens)
+            and self.tokens[index].type in _ASSIGNMENT_OPERATORS
+        )
 
     def parse_import(self) -> ImportDeclaration:
         self.expect(TOKEN_TYPE.IMPORT, "'import'")
@@ -337,6 +396,91 @@ class Parser:
         statements = self.parse_block_contents()
         self.expect(TOKEN_TYPE.RBRACE, "'}'")
         return ModuleDeclaration(name.value or "", tuple(statements), exported)
+
+    def _anonymous_type_name(self) -> str:
+        self._anonymous_type_index += 1
+        return f"__anonymous_type_{self._anonymous_type_index}"
+
+    def parse_type_declaration(self, exported: bool = False):
+        if self.current.type == TOKEN_TYPE.STRUCT:
+            return self.parse_struct_declaration(exported)
+        if self.current.type == TOKEN_TYPE.UNION:
+            return self.parse_union_declaration(exported)
+        return self.parse_enum_declaration(exported)
+
+    def parse_struct_declaration(self, exported: bool = False) -> StructDeclaration:
+        self.expect(TOKEN_TYPE.STRUCT, "'struct'")
+        name = None
+        if self.current.type == TOKEN_TYPE.ID:
+            name = self.advance().value or ""
+            if name in self.known_type_names:
+                raise ParseError(f"duplicate type name {name!r}", self.current)
+            self.known_type_names.add(name)
+        self.expect(TOKEN_TYPE.LBRACE, "'{'")
+        fields: list[VariableDeclaration] = []
+        nested: list[StructDeclaration | UnionDeclaration | EnumDeclaration] = []
+        while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
+            if self.current.type in {
+                TOKEN_TYPE.STRUCT,
+                TOKEN_TYPE.UNION,
+                TOKEN_TYPE.ENUM,
+            }:
+                nested.append(self.parse_type_declaration())
+            else:
+                fields.append(self.parse_declaration())
+        self.expect(TOKEN_TYPE.RBRACE, "'}'")
+        if self.current.type == TOKEN_TYPE.SEMICOLON:
+            self.advance()
+        return StructDeclaration(name, tuple(fields), tuple(nested), exported)
+
+    def parse_union_declaration(self, exported: bool = False) -> UnionDeclaration:
+        self.expect(TOKEN_TYPE.UNION, "'union'")
+        name = None
+        if self.current.type == TOKEN_TYPE.ID:
+            name = self.advance().value or ""
+            if name in self.known_type_names:
+                raise ParseError(f"duplicate type name {name!r}", self.current)
+            self.known_type_names.add(name)
+        self.expect(TOKEN_TYPE.LBRACE, "'{'")
+        fields: list[VariableDeclaration] = []
+        nested: list[StructDeclaration | UnionDeclaration | EnumDeclaration] = []
+        while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
+            if self.current.type in {
+                TOKEN_TYPE.STRUCT,
+                TOKEN_TYPE.UNION,
+                TOKEN_TYPE.ENUM,
+            }:
+                nested.append(self.parse_type_declaration())
+            else:
+                fields.append(self.parse_declaration())
+        self.expect(TOKEN_TYPE.RBRACE, "'}'")
+        if self.current.type == TOKEN_TYPE.SEMICOLON:
+            self.advance()
+        return UnionDeclaration(name, tuple(fields), tuple(nested), exported)
+
+    def parse_enum_declaration(self, exported: bool = False) -> EnumDeclaration:
+        self.expect(TOKEN_TYPE.ENUM, "'enum'")
+        value_type = self.parse_type_spec()
+        if value_type.pointer_depth or value_type.is_array or value_type.is_function:
+            raise ParseError("an enum value type must be an integer type", self.current)
+        name = None
+        if self.current.type == TOKEN_TYPE.ID:
+            name = self.advance().value or ""
+            if name in self.known_type_names:
+                raise ParseError(f"duplicate type name {name!r}", self.current)
+            self.known_type_names.add(name)
+        self.expect(TOKEN_TYPE.LBRACE, "'{'")
+        members: list[EnumMember] = []
+        while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
+            member = self.expect(TOKEN_TYPE.ID, "an enum member name")
+            self.expect(TOKEN_TYPE.EQUAL, "'='")
+            value = self.parse_expression()
+            self.expect(TOKEN_TYPE.SEMICOLON, "';'")
+            members.append(EnumMember(member.value or "", value))
+        self.expect(TOKEN_TYPE.RBRACE, "'}'")
+        if self.current.type == TOKEN_TYPE.SEMICOLON:
+            self.advance()
+        return EnumDeclaration(name, value_type, tuple(members), exported)
 
     def parse_if_statement(self) -> IfStatement:
         branches = []
@@ -362,7 +506,13 @@ class Parser:
         initializer = None
         if self.current.type == TOKEN_TYPE.EQUAL:
             self.advance()
-            if type_spec.is_array and self.current.type == TOKEN_TYPE.LBRACE:
+            aggregate_definition = type_spec.aggregate_definition
+            if (
+                self.current.type == TOKEN_TYPE.LBRACE
+                and aggregate_definition is not None
+            ):
+                initializer = StructLiteral(None, self.parse_array_literal().elements)
+            elif type_spec.is_array and self.current.type == TOKEN_TYPE.LBRACE:
                 initializer = self.parse_array_literal()
             else:
                 initializer = self.parse_expression()
@@ -409,6 +559,7 @@ class Parser:
 
         function_return = None
         function_parameters = ()
+        aggregate_definition = None
         type_token = self.current
         if type_token.type == TOKEN_TYPE.FUNC:
             self.advance()
@@ -427,11 +578,66 @@ class Parser:
         elif type_token.type == TOKEN_TYPE.VOID:
             type_name = "void"
             self.advance()
-        elif type_token.type == TOKEN_TYPE.ID and type_token.value in _TYPE_NAMES:
+        elif type_token.type == TOKEN_TYPE.INTEGER and type_token.value in {
+            "8",
+            "16",
+            "32",
+            "64",
+            "128",
+        }:
+            # Nitro accepts a bare integer width as shorthand for a signed type.
+            type_name = f"i{type_token.value}"
+            self.advance()
+        elif type_token.type == TOKEN_TYPE.STRUCT:
+            self.advance()
+            self.expect(TOKEN_TYPE.LBRACE, "'{' for an anonymous struct type")
+            fields: list[VariableDeclaration] = []
+            nested: list[StructDeclaration | UnionDeclaration | EnumDeclaration] = []
+            while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
+                if self.current.type in {
+                    TOKEN_TYPE.STRUCT,
+                    TOKEN_TYPE.UNION,
+                    TOKEN_TYPE.ENUM,
+                }:
+                    nested.append(self.parse_type_declaration())
+                else:
+                    fields.append(self.parse_declaration())
+            self.expect(TOKEN_TYPE.RBRACE, "'}'")
+            type_name = self._anonymous_type_name()
+            aggregate_definition = StructDeclaration(None, tuple(fields), tuple(nested))
+            self.known_type_names.add(type_name)
+        elif type_token.type == TOKEN_TYPE.UNION:
+            self.advance()
+            self.expect(TOKEN_TYPE.LBRACE, "'{' for an anonymous union type")
+            fields = []
+            nested = []
+            while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
+                if self.current.type in {
+                    TOKEN_TYPE.STRUCT,
+                    TOKEN_TYPE.UNION,
+                    TOKEN_TYPE.ENUM,
+                }:
+                    nested.append(self.parse_type_declaration())
+                else:
+                    fields.append(self.parse_declaration())
+            self.expect(TOKEN_TYPE.RBRACE, "'}'")
+            type_name = self._anonymous_type_name()
+            aggregate_definition = UnionDeclaration(None, tuple(fields), tuple(nested))
+            self.known_type_names.add(type_name)
+        elif type_token.type == TOKEN_TYPE.ENUM:
+            aggregate_definition = self.parse_enum_declaration()
+            if aggregate_definition.name is not None:
+                raise ParseError("an inline enum type must be anonymous", type_token)
+            type_name = self._anonymous_type_name()
+            self.known_type_names.add(type_name)
+        elif (
+            type_token.type == TOKEN_TYPE.ID
+            and type_token.value in self.known_type_names
+        ):
             type_name = type_token.value or ""
             self.advance()
         else:
-            raise ParseError("expected a primitive type", type_token)
+            raise ParseError("expected a known type", type_token)
 
         pointer_depth = 0
         while self.current.type == TOKEN_TYPE.ASTERISK:
@@ -474,6 +680,7 @@ class Parser:
             alignment,
             function_return,
             function_parameters,
+            aggregate_definition,
         )
 
     def parse_expression(self) -> Expression:
@@ -558,6 +765,19 @@ class Parser:
                         self.advance()
                 self.expect(TOKEN_TYPE.RPAREN, "')'")
                 expression = Call(expression, tuple(arguments))
+            elif self.current.type == TOKEN_TYPE.LBRACE and isinstance(
+                expression, Identifier
+            ):
+                self.advance()
+                values = []
+                if self.current.type != TOKEN_TYPE.RBRACE:
+                    while True:
+                        values.append(self.parse_expression())
+                        if self.current.type != TOKEN_TYPE.COMMA:
+                            break
+                        self.advance()
+                self.expect(TOKEN_TYPE.RBRACE, "'}'")
+                expression = StructLiteral(expression.name, tuple(values))
             else:
                 break
         return expression
@@ -568,7 +788,10 @@ class Parser:
         type_token = self.tokens[self.index + 1]
         if type_token.type in {TOKEN_TYPE.VOID, TOKEN_TYPE.FUNC}:
             return True
-        return type_token.type == TOKEN_TYPE.ID and type_token.value in _TYPE_NAMES
+        return (
+            type_token.type == TOKEN_TYPE.ID
+            and type_token.value in self.known_type_names
+        )
 
     def parse_array_literal(self) -> ArrayLiteral:
         self.expect(TOKEN_TYPE.LBRACE, "'{'")
