@@ -208,10 +208,13 @@ def _compile_sources(arguments: Arguments, terminal: Terminal) -> bool:
         terminal.error(str(error))
         return False
     except Codegen.CodegenError as error:
-        module_list = ", ".join(programs) or ", ".join(
-            Path(path).stem for path in arguments.sources
-        )
-        terminal.error(f"{module_list}: code generation error: {error}")
+        if error.source_path is not None:
+            terminal.error(f"code generation error: {error}")
+        else:
+            module_list = ", ".join(programs) or ", ".join(
+                Path(path).stem for path in arguments.sources
+            )
+            terminal.error(f"{module_list}: code generation error: {error}")
         return False
     except OSError as error:
         terminal.error(f"cannot write output: {error}")

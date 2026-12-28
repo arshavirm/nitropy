@@ -317,3 +317,6 @@ class Program:
     declarations: tuple[VariableDeclaration, ...]
     entries: tuple[EntryPoint, ...] = ()
     statements: tuple[Statement, ...] | None = None
+    source_path: str | None = None
+    source_text: str | None = None
+    source_positions: dict[int, int] | None = None

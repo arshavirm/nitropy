@@ -71,6 +71,30 @@ _MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 class CodegenError(Exception):
     """Raised when an AST node cannot be lowered to LLVM IR."""
 
+    def __init__(
+        self,
+        message: str,
+        source_path: str | None = None,
+        line: int | None = None,
+        column: int | None = None,
+        source_line: str | None = None,
+    ) -> None:
+        self.message = message
+        self.source_path = source_path
+        self.line = line
+        self.column = column
+        self.source_line = source_line
+        super().__init__(message)
+
+    def __str__(self) -> str:
+        if self.source_path is None or self.line is None or self.column is None:
+            return self.message
+        pointer = " " * max(self.column - 1, 0) + "^"
+        detail = f"{self.source_path}:{self.line}:{self.column}: {self.message}"
+        if self.source_line is not None:
+            return f"{detail}\n{self.source_line}\n{pointer}"
+        return detail
+
 
 @dataclass(frozen=True)
 class _GlobalSymbol:
@@ -154,6 +178,7 @@ class CodeGenerator:
         self._aggregate_infos_by_ir_type: dict[int, _AggregateInfo] = {}
         self._enum_values: dict[str, tuple[ir.Constant, str]] = {}
         self._anonymous_llvm_type_index = 0
+        self._diagnostic_module: str | None = None
 
     def generate(
         self, node: Expression | Program, entry_name: str | None = None
@@ -350,6 +375,7 @@ class CodeGenerator:
 
             for module_name, program in programs.items():
                 root = (module_name,)
+                self._diagnostic_module = module_name
                 self.variables = self._visible_variables(root)
                 self.functions = self._visible_functions(root)
                 self.generic_functions = self._visible_generic_functions(root)
@@ -367,6 +393,7 @@ class CodeGenerator:
                 )
 
             module_name, entry = selected
+            self._diagnostic_module = module_name
             self.variables = self._visible_variables((module_name,))
             self.functions = self._visible_functions((module_name,))
             self.generic_functions = self._visible_generic_functions((module_name,))
@@ -794,6 +821,7 @@ class CodeGenerator:
             if not isinstance(symbol.declaration, FunctionDeclaration):
                 continue
             declaration = symbol.declaration
+            self._diagnostic_module = symbol.path[0]
             self.builder = ir.IRBuilder(symbol.function.append_basic_block("entry"))
             self.variables = self._visible_variables(symbol.path[:-1])
             self.functions = self._visible_functions(symbol.path[:-1])
@@ -1053,7 +1081,7 @@ class CodeGenerator:
             isinstance(initializer, TextLiteral)
             and initializer.token_type == TOKEN_TYPE.STRING
         ):
-            size = len(self._decode_text(initializer).encode("utf-8"))
+            size = len(self._decode_text(initializer))
         else:
             raise CodegenError("an unsized array needs a string or array initializer")
         if size <= 0:
@@ -1220,6 +1248,7 @@ class CodeGenerator:
     def _emit_runtime_statements(
         self, module_path: tuple[str, ...], statements: tuple[Statement, ...]
     ) -> None:
+        self._diagnostic_module = module_path[0]
         self.variables = self._visible_variables(module_path)
         self.functions = self._visible_functions(module_path)
         self.generic_functions = self._visible_generic_functions(module_path)
@@ -1268,6 +1297,15 @@ class CodeGenerator:
     def _constant_initializer(
         self, expression: Expression | None, value_type: ir.Type, spec: TypeSpec
     ) -> ir.Constant | None:
+        if (
+            isinstance(expression, Cast)
+            and isinstance(value_type, ir.IntType)
+            and value_type.width > 1
+            and self._type_name(expression.target) == self._type_name(spec)
+        ):
+            integer = self._integer_constant_expression_value(expression.operand)
+            if integer is not None:
+                return ir.Constant(value_type, integer % (1 << value_type.width))
         aggregate_info = self._aggregate_info_for_type(value_type)
         if aggregate_info is not None:
             if aggregate_info.kind == "union":
@@ -1361,7 +1399,7 @@ class CodeGenerator:
             isinstance(expression, TextLiteral)
             and expression.token_type == TOKEN_TYPE.CHARACTER
         ):
-            raw = self._decode_text(expression).encode("utf-8")
+            raw = self._decode_text(expression)
             if len(raw) == 1 and isinstance(value_type, ir.IntType):
                 return ir.Constant(value_type, raw[0])
         if (
@@ -1371,7 +1409,7 @@ class CodeGenerator:
             if isinstance(value_type, ir.ArrayType) and isinstance(
                 value_type.element, ir.IntType
             ):
-                raw = self._decode_text(expression).encode("utf-8")
+                raw = self._decode_text(expression)
                 if len(raw) != value_type.count:
                     raise CodegenError("string length does not match the array length")
                 return ir.Constant(
@@ -1396,43 +1434,70 @@ class CodeGenerator:
             for statement in statements:
                 if self.builder.block.is_terminated:
                     break
-                if isinstance(statement, VariableDeclaration):
-                    if statement.exported:
-                        raise CodegenError(
-                            "export is only valid for module-level declarations"
-                        )
-                    self._emit_declaration(statement)
-                elif isinstance(statement, IfStatement):
-                    self._emit_if(statement)
-                elif isinstance(statement, MatchStatement):
-                    self._emit_match(statement)
-                elif isinstance(statement, WhileStatement):
-                    self._emit_while(statement)
-                elif isinstance(statement, ForStatement):
-                    self._emit_for(statement)
-                elif isinstance(statement, LoopStatement):
-                    self._emit_loop(statement)
-                elif isinstance(statement, BreakStatement):
-                    self._emit_loop_control(statement, is_break=True)
-                elif isinstance(statement, ContinueStatement):
-                    self._emit_loop_control(statement, is_break=False)
-                elif isinstance(statement, BlockStatement):
-                    self._emit_block(statement.block)
-                elif isinstance(statement, Assignment):
-                    self._emit_assignment(statement)
-                elif isinstance(statement, ReturnStatement):
-                    self._emit_return(statement)
-                elif isinstance(statement, ExpressionStatement):
-                    if isinstance(statement.expression, Call):
-                        self._emit_call(statement.expression, allow_void=True)
-                    else:
-                        self._emit_expression(statement.expression)
-                else:
-                    raise CodegenError(
-                        f"unsupported statement: {type(statement).__name__}"
+                try:
+                    self._emit_statement(statement)
+                except CodegenError as error:
+                    if error.source_path is not None:
+                        raise
+                    program = self._source_programs.get(self._diagnostic_module)
+                    positions = program.source_positions if program else None
+                    position = positions.get(id(statement)) if positions else None
+                    if (
+                        program is None
+                        or program.source_path is None
+                        or program.source_text is None
+                        or position is None
+                    ):
+                        raise
+                    line = program.source_text.count("\n", 0, position) + 1
+                    line_start = program.source_text.rfind("\n", 0, position) + 1
+                    column = position - line_start + 1
+                    source_lines = program.source_text.splitlines()
+                    source_line = (
+                        source_lines[line - 1] if line <= len(source_lines) else ""
                     )
+                    raise CodegenError(
+                        error.message,
+                        program.source_path,
+                        line,
+                        column,
+                        source_line,
+                    ) from error
         finally:
             self._scopes.pop()
+
+    def _emit_statement(self, statement: Statement) -> None:
+        if isinstance(statement, VariableDeclaration):
+            if statement.exported:
+                raise CodegenError("export is only valid for module-level declarations")
+            self._emit_declaration(statement)
+        elif isinstance(statement, IfStatement):
+            self._emit_if(statement)
+        elif isinstance(statement, MatchStatement):
+            self._emit_match(statement)
+        elif isinstance(statement, WhileStatement):
+            self._emit_while(statement)
+        elif isinstance(statement, ForStatement):
+            self._emit_for(statement)
+        elif isinstance(statement, LoopStatement):
+            self._emit_loop(statement)
+        elif isinstance(statement, BreakStatement):
+            self._emit_loop_control(statement, is_break=True)
+        elif isinstance(statement, ContinueStatement):
+            self._emit_loop_control(statement, is_break=False)
+        elif isinstance(statement, BlockStatement):
+            self._emit_block(statement.block)
+        elif isinstance(statement, Assignment):
+            self._emit_assignment(statement)
+        elif isinstance(statement, ReturnStatement):
+            self._emit_return(statement)
+        elif isinstance(statement, ExpressionStatement):
+            if isinstance(statement.expression, Call):
+                self._emit_call(statement.expression, allow_void=True)
+            else:
+                self._emit_expression(statement.expression)
+        else:
+            raise CodegenError(f"unsupported statement: {type(statement).__name__}")
 
     def _emit_return(self, statement: ReturnStatement) -> None:
         return_spec = self._current_return_type
@@ -1906,7 +1971,7 @@ class CodeGenerator:
                 spec = TypeSpec(
                     spec.name,
                     spec.pointer_depth,
-                    len(self._decode_text(declaration.initializer).encode("utf-8")),
+                    len(self._decode_text(declaration.initializer)),
                     True,
                     spec.is_const,
                     spec.is_volatile,
@@ -1976,7 +2041,7 @@ class CodeGenerator:
             isinstance(initializer, TextLiteral)
             and initializer.token_type == TOKEN_TYPE.STRING
         ):
-            raw = self._decode_text(initializer).encode("utf-8")
+            raw = self._decode_text(initializer)
             values: tuple[Expression, ...] = tuple(
                 NumberLiteral(str(byte), TOKEN_TYPE.INTEGER) for byte in raw
             )
@@ -2314,6 +2379,19 @@ class CodeGenerator:
         destination_type = self._value_type(cast.target)
         destination_name = self._type_name(cast.target)
 
+        # Integer literals have no fixed source width. Materialize an explicit
+        # integer-literal cast at the destination width, with modulo behavior
+        # for negative values cast to an unsigned type.
+        if isinstance(destination_type, ir.IntType) and destination_type.width > 1:
+            integer = self._integer_constant_expression_value(cast.operand)
+            if integer is not None:
+                return (
+                    ir.Constant(
+                        destination_type, integer % (1 << destination_type.width)
+                    ),
+                    False,
+                )
+
         # Arrays are memory objects, so reinterpret their address then load the
         # destination aggregate. LLVM does not permit aggregate-to-aggregate bitcast.
         if isinstance(destination_type, ir.ArrayType):
@@ -2328,7 +2406,9 @@ class CodeGenerator:
                 raise CodegenError("an array cast requires an array source")
             if self._type_size(source_type) != self._type_size(destination_type):
                 raise CodegenError(
-                    "reinterpret casts require source and destination to have equal byte sizes"
+                    f"cannot reinterpret array value ({self._type_size(source_type)} bytes) "
+                    f"as {destination_name} ({self._type_size(destination_type)} bytes); "
+                    "source and destination must have equal byte sizes"
                 )
             destination_pointer = self.builder.bitcast(
                 slot, destination_type.as_pointer()
@@ -2344,7 +2424,9 @@ class CodeGenerator:
             raise CodegenError("array casts require array types on both sides")
         if self._type_size(source_type) != self._type_size(destination_type):
             raise CodegenError(
-                "reinterpret casts require source and destination to have equal byte sizes"
+                f"cannot reinterpret {source_type} ({self._type_size(source_type)} bytes) "
+                f"as {destination_name} ({self._type_size(destination_type)} bytes); "
+                "source and destination must have equal byte sizes"
             )
         if isinstance(source_type, ir.PointerType) != isinstance(
             destination_type, ir.PointerType
@@ -2472,6 +2554,22 @@ class CodeGenerator:
         if expression.token_type not in _INTEGER_TOKENS:
             return None
         return int(expression.value, _BASES[expression.token_type])
+
+    @staticmethod
+    def _integer_constant_expression_value(expression: Expression) -> int | None:
+        if isinstance(expression, NumberLiteral):
+            return CodeGenerator._integer_literal_value(expression)
+        if isinstance(expression, UnaryOperation) and isinstance(
+            expression.operand, NumberLiteral
+        ):
+            value = CodeGenerator._integer_literal_value(expression.operand)
+            if value is None:
+                return None
+            if expression.operator == TOKEN_TYPE.MINUS:
+                return -value
+            if expression.operator == TOKEN_TYPE.PLUS:
+                return value
+        return None
 
     @staticmethod
     def _integer_constant(
@@ -3032,7 +3130,7 @@ class CodeGenerator:
                     raise CodegenError(
                         "a character literal cannot initialize a floating-point type"
                     )
-                raw = self._decode_text(expression).encode("utf-8")
+                raw = self._decode_text(expression)
                 if len(raw) != 1:
                     raise CodegenError(
                         "a character literal must encode to exactly one byte"
@@ -3380,7 +3478,7 @@ class CodeGenerator:
         raise CodegenError(f"unsupported numeric token: {number.token_type}")
 
     def _emit_string_pointer(self, literal: TextLiteral) -> ir.Value:
-        raw = self._decode_text(literal).encode("utf-8")
+        raw = self._decode_text(literal)
         array_type = ir.ArrayType(ir.IntType(8), len(raw))
         name = f".nitro.str.{self._string_index}"
         self._string_index += 1
@@ -3398,14 +3496,94 @@ class CodeGenerator:
         )
 
     @staticmethod
-    def _decode_text(literal: TextLiteral) -> str:
-        try:
-            value = python_ast.literal_eval(literal.value)
-        except (SyntaxError, ValueError) as error:
-            raise CodegenError(f"invalid quoted literal: {literal.value}") from error
-        if not isinstance(value, str):
+    def _decode_text(literal: TextLiteral) -> bytes:
+        quote = "'" if literal.token_type == TOKEN_TYPE.CHARACTER else '"'
+        if (
+            len(literal.value) < 2
+            or literal.value[0] != quote
+            or literal.value[-1] != quote
+        ):
             raise CodegenError("expected a quoted text literal")
-        return value
+        contents = literal.value[1:-1]
+        output = bytearray()
+        chunk_start = 0
+        index = 0
+        while index < len(contents):
+            if (
+                contents[index] == "\\"
+                and index + 2 < len(contents)
+                and contents[index + 1] == "0"
+                and contents[index + 2] in "xobiu"
+            ):
+                chunk = contents[chunk_start:index]
+                if chunk:
+                    try:
+                        decoded = python_ast.literal_eval(quote + chunk + quote)
+                    except (SyntaxError, ValueError) as error:
+                        raise CodegenError(
+                            f"invalid string escape in {literal.value}"
+                        ) from error
+                    output.extend(decoded.encode("utf-8"))
+
+                marker = contents[index + 2]
+                base = {"x": 16, "o": 8, "b": 2, "i": 10, "u": 10}[marker]
+                digits_start = index + 3
+                digits_end = digits_start
+                if (
+                    marker == "i"
+                    and digits_end < len(contents)
+                    and contents[digits_end] in "+-"
+                ):
+                    digits_end += 1
+                valid_digits = {
+                    2: "01",
+                    8: "01234567",
+                    10: "0123456789",
+                    16: "0123456789abcdefABCDEF",
+                }[base]
+                digit_count = 0
+                while (
+                    digits_end < len(contents) and contents[digits_end] in valid_digits
+                ):
+                    digits_end += 1
+                    digit_count += 1
+                if digit_count == 0:
+                    raise CodegenError(
+                        f"numeric string escape {contents[index:digits_end]!r} has no digits"
+                    )
+                digits = contents[digits_start:digits_end]
+                try:
+                    value = int(digits, base)
+                except ValueError as error:
+                    raise CodegenError(
+                        f"invalid numeric string escape {contents[index:digits_end]!r}"
+                    ) from error
+                minimum, maximum = (-128, 127) if marker == "i" else (0, 255)
+                if not minimum <= value <= maximum:
+                    kind = "signed byte" if marker == "i" else "byte"
+                    raise CodegenError(
+                        f"numeric string escape {contents[index:digits_end]!r} "
+                        f"does not fit in a {kind} ({minimum} through {maximum})"
+                    )
+                output.append(value & 0xFF)
+                index = digits_end
+                chunk_start = index
+                continue
+            if contents[index] == "\\" and index + 1 < len(contents):
+                index += 2
+            else:
+                index += 1
+
+        chunk = contents[chunk_start:]
+        if chunk:
+            try:
+                decoded = python_ast.literal_eval(quote + chunk + quote)
+            except (SyntaxError, ValueError) as error:
+                raise CodegenError(
+                    f"invalid string escape in {literal.value}"
+                ) from error
+            output.extend(decoded.encode("utf-8"))
+        return bytes(output)
 
 
 def generate_module(

@@ -62,7 +62,8 @@ def _source_imports(program: Program) -> tuple[ImportDeclaration, ...]:
 
 def _parse_source(path: Path, source: str) -> Program:
     try:
-        parsed = Parser(Lexer(source).tokenize()).parse()
+        parser = Parser(Lexer(source).tokenize(), source_text=source)
+        parsed = parser.parse()
     except (LexerError, ParseError) as error:
         token = error.token
         line = source.count("\n", 0, token.pos) + 1
@@ -78,7 +79,14 @@ def _parse_source(path: Path, source: str) -> Program:
         ) from error
     if not isinstance(parsed, Program):
         raise SourceLoadError(f"{path}: source file does not contain a Nitro program")
-    return parsed
+    return Program(
+        parsed.declarations,
+        parsed.entries,
+        parsed.statements,
+        str(path),
+        source,
+        parser.source_positions,
+    )
 
 
 def load_modules(paths: tuple[str, ...]) -> tuple[dict[str, Program], tuple[Path, ...]]:

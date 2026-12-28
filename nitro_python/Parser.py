@@ -99,8 +99,10 @@ class ParseError(Exception):
 
 
 class Parser:
-    def __init__(self, tokens: list[Token]) -> None:
+    def __init__(self, tokens: list[Token], source_text: str | None = None) -> None:
         self.tokens = tokens
+        self.source_text = source_text
+        self.source_positions: dict[int, int] = {}
         self.index = 0
         self.known_type_names = set(_TYPE_NAMES)
         self._anonymous_type_index = 0
@@ -319,6 +321,12 @@ class Parser:
         return Block(tuple(statements))
 
     def parse_statement(self):
+        start = self.current.pos
+        statement = self._parse_statement()
+        self.source_positions[id(statement)] = start
+        return statement
+
+    def _parse_statement(self):
         if self.current.type == TOKEN_TYPE.LBRACE:
             return BlockStatement(self.parse_block())
         if self.current.type == TOKEN_TYPE.EXPORT:
@@ -896,7 +904,24 @@ class Parser:
         if allow_struct_literals is not None:
             self._allow_struct_literals = allow_struct_literals
         try:
-            return self.parse_logical_or()
+            expression = self.parse_logical_or()
+            while self.current.type == TOKEN_TYPE.BSLASH:
+                operator = self.advance()
+                right = self.parse_logical_or()
+                if not (
+                    isinstance(expression, TextLiteral)
+                    and expression.token_type == TOKEN_TYPE.STRING
+                    and isinstance(right, TextLiteral)
+                    and right.token_type == TOKEN_TYPE.STRING
+                ):
+                    raise ParseError(
+                        "string concatenation with '\\' requires string literals on both sides",
+                        operator,
+                    )
+                expression = TextLiteral(
+                    expression.value[:-1] + right.value[1:], TOKEN_TYPE.STRING
+                )
+            return expression
         finally:
             self._allow_struct_literals = previous
 
