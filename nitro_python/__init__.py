@@ -1,6 +1,7 @@
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 __author__ = "Arshavir Mirzakhani"
 
+from .api import Compiler, CompilerOptions
 from .Codegen import (
     CodeGenerator,
     CodegenError,
@@ -15,6 +16,8 @@ from .Codegen import (
 __all__ = [
     "CodegenError",
     "CodeGenerator",
+    "Compiler",
+    "CompilerOptions",
     "__author__",
     "__version__",
     "compile_module",

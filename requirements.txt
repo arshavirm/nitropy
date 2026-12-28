@@ -1,1 +1,3 @@
 llvmlite
+colorama>=0.4.6
+tomli>=2.0; python_version < "3.11"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -10,6 +11,7 @@ from typing import Sequence
 from . import Codegen, __version__
 from . import ModuleLoader
 from .Terminal import Terminal
+from . import project as Project
 
 VERSION = __version__
 
@@ -57,7 +59,8 @@ def _argument_parser() -> argparse.ArgumentParser:
             "  nitro program.nitro\n"
             "  nitro --entry test program.nitro\n"
             "  nitro -c -O2 --entry test -o program.o program.nitro\n"
-            "  nitro -c -l -o library.o library.nitro"
+            "  nitro -c -l -o library.o library.nitro\n"
+            "Project commands: nitro new NAME, nitro build, nitro clean, nitro run NAME"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -257,9 +260,110 @@ def _compile_sources(arguments: Arguments, terminal: Terminal) -> bool:
     return True
 
 
-def run(argv: Sequence[str] | None = None) -> int:
+def _project_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="nitro",
+        description="Create and build Nitro projects, or run project commands.",
+    )
+    commands = parser.add_subparsers(dest="project_command", required=True)
+
+    new_parser = commands.add_parser("new", help="create a new Nitro project")
+    new_parser.add_argument("name", metavar="PROJECT_NAME")
+    new_parser.add_argument(
+        "--color", choices=("auto", "always", "never"), default="auto"
+    )
+
+    build_parser = commands.add_parser("build", help="build the current Nitro project")
+    build_parser.add_argument("--entry", help="override the configured program entry")
+    build_parser.add_argument(
+        "--library", action="store_true", help="emit a library object and skip linking"
+    )
+    build_parser.add_argument("--optimization", "-O", choices=range(4), type=int)
+    build_parser.add_argument("--target", help="override the LLVM target triple")
+    build_parser.add_argument(
+        "--cc", help="C compiler/linker executable (default: auto-detect)"
+    )
+    build_parser.add_argument("-v", "--verbose", action="store_true")
+    build_parser.add_argument("-q", "--quiet", action="store_true")
+    build_parser.add_argument(
+        "--color", choices=("auto", "always", "never"), default="auto"
+    )
+
+    clean_parser = commands.add_parser(
+        "clean", help="remove the current project's .build directory"
+    )
+    clean_parser.add_argument(
+        "--color", choices=("auto", "always", "never"), default="auto"
+    )
+
+    run_parser = commands.add_parser("run", help="run a named command from nitro_build")
+    run_parser.add_argument("name", metavar="COMMAND_NAME")
+    run_parser.add_argument(
+        "args",
+        nargs=argparse.REMAINDER,
+        help="arguments forwarded to the configured command",
+    )
+    run_parser.add_argument(
+        "--color", choices=("auto", "always", "never"), default="auto"
+    )
+    return parser
+
+
+def _run_project_command(argv: Sequence[str]) -> int:
     try:
-        arguments = _parse_arguments(argv)
+        options = _project_parser().parse_args(argv)
+    except SystemExit as error:
+        return int(error.code)
+    terminal = Terminal(color=options.color)
+    if options.project_command == "new":
+        try:
+            project_root = Project.create_project(options.name)
+        except Project.ProjectError as error:
+            terminal.error(str(error))
+            return 1
+        terminal.success(f"created Nitro project at {project_root}")
+        return 0
+
+    try:
+        root = Project.find_project_root()
+        config = Project.load_project(root)
+        if options.project_command == "clean":
+            if Project.clean_project(config):
+                terminal.success(f"cleaned {root / '.build'}")
+            else:
+                terminal.info(f"nothing to clean in {root}")
+            return 0
+        if options.project_command == "run":
+            return Project.run_project_command(config, options.name, options.args)
+        if options.verbose and options.quiet:
+            terminal.error("--verbose and --quiet cannot be used together")
+            return 2
+        if options.verbose:
+            terminal.info(f"building {config.name} from {config.source_dir}")
+            terminal.info(f"C toolchain: {options.cc or config.cc}")
+        output = Project.build_project(
+            config,
+            entry=options.entry,
+            library=options.library if options.library else None,
+            optimization=options.optimization,
+            target=options.target,
+            cc=options.cc,
+            warning_handler=None if options.quiet else terminal.warning,
+        )
+        if not options.quiet:
+            terminal.success(f"built {output}")
+        return 0
+    except (Project.ProjectError, OSError) as error:
+        terminal.error(str(error))
+        return 1
+
+
+def run(argv: Sequence[str] | None = None) -> int:
+    actual_argv = list(argv) if argv is not None else sys.argv[1:]
+    if actual_argv and actual_argv[0] in {"new", "build", "clean", "run"}:
+        return _run_project_command(actual_argv)
+    try:
+        arguments = _parse_arguments(actual_argv)
     except ValueError as error:
         Terminal().error(str(error))
         return 2

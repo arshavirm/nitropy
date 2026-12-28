@@ -20,6 +20,9 @@ The compiler currently handles core Nitro programs, including:
 - `if`, `else if`, and `else` branching; ordered `match`/`case` selection with fallback branches; `while`, `loop`, and scoped nested blocks.
 - `break` and `continue` control flow inside loops.
 - Equal-size reinterpret casts, including pointer and array types.
+- Inline assembly blocks with LLVM operand constraints and templates.
+- Compile-time values (`$size`, `$module`, `$target`, `$include`, `$env`) and conditional definitions, warnings, and errors.
+- Custom arithmetic directives for user-defined types.
 - Single-line (`//`) and multiline (`/* ... */`) comments.
 - Named `entry` blocks, selected by the compiler when compiling a program.
 - LLVM IR output and native object-file generation.
@@ -29,7 +32,7 @@ Nitro is actively evolving. The compiler currently focuses on the language featu
 ## Requirements
 
 - Python 3.10 or newer
-- `llvmlite` (installed automatically with Nitro)
+- `llvmlite` and `colorama` (installed automatically with Nitro)
 
 ## Install
 
@@ -79,7 +82,25 @@ This writes `hello.o` next to the source file. The compiler emits the object fil
 
 ## Python API
 
-The package exposes the same compiler steps for Python tools:
+The package offers one-shot helpers and a reusable `Compiler` facade. Use the facade to apply the same target and compile-time environment to several inputs:
+
+```python
+from nitro_python import Compiler, CompilerOptions
+
+compiler = Compiler(CompilerOptions(
+    module_name="app",
+    target_triple="x86_64-pc-linux-gnu",
+    env={"BUILD_NUMBER": ("u32", "17")},
+))
+module = compiler.compile_source(
+    'entry start { u32 build = $env("BUILD_NUMBER"); }',
+    entry_name="start",
+)
+compiler.verify(module)
+object_bytes = compiler.emit_object(module, optimization=2)
+```
+
+For direct access to individual stages, the package also exposes the existing one-shot helpers:
 
 ```python
 from nitro_python import compile_source, compile_module, verify_module
@@ -95,6 +116,18 @@ object_bytes = compile_module(module, optimization=2)
 
 Use `compile_sources()` for a mapping of module names to source text, or `compile_programs()` when the source files have already been parsed. `compile_module()` accepts an optional LLVM target triple and optimization level from 0 through 3.
 
+## Project builds
+
+Create a Nitro project with a `nitro_build` TOML configuration, a `src/` source tree, and a `.build/` output directory:
+
+```console
+nitro new hello-nitro
+cd hello-nitro
+nitro build
+```
+
+`nitro build` detects an installed C compiler driver and links the configured entry point. Select a toolchain with `nitro build --cc clang`, remove generated files with `nitro clean`, and run named commands from the project's `[commands]` table with `nitro run NAME`. The project schema and current dependency support are documented in the [project system guide](https://nitro.arshavirm.com/project-system/).
+
 ## Command-line options
 
 ```text
@@ -109,6 +142,7 @@ nitro [OPTIONS] SOURCE [SOURCE ...]
 | `-O0` through `-O3`, `-O` | Set optimization level. `-O` is equivalent to `-O2`; the default is `-O0`. |
 | `--opt-level LEVEL` | Set optimization level from 0 through 3. |
 | `--target TRIPLE` | Choose the LLVM target triple used for native object generation. |
+| `--env NAME=TYPE:VALUE` | Set a typed value for `$env`; may be repeated. |
 | `-l`, `--library` | Compile in library mode, ignoring all declared entry blocks. |
 | `--color auto\|always\|never` | Control colored status and error messages. The default is `auto`. |
 | `-v`, `--verbose` | Show compilation progress. |

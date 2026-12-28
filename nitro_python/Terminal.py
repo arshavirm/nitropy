@@ -1,26 +1,16 @@
-"""Small terminal formatting helpers used by the Nitro command line tools."""
+"""Color-aware terminal messages for the Nitro command line."""
 
 from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass
 from typing import TextIO
 
-
-@dataclass(frozen=True)
-class _Palette:
-    reset: str = "\x1b[0m"
-    red: str = "\x1b[31m"
-    yellow: str = "\x1b[33m"
-    green: str = "\x1b[32m"
-    blue: str = "\x1b[34m"
+from colorama import Fore, Style, just_fix_windows_console
 
 
 class Terminal:
-    """Print concise, optionally colored status messages."""
-
-    _colors = _Palette()
+    """Print concise status messages with portable, optional color."""
 
     def __init__(self, stream: TextIO | None = None, color: str = "auto") -> None:
         self.stream = stream or sys.stderr
@@ -32,20 +22,22 @@ class Terminal:
             and os.environ.get("TERM", "") != "dumb"
             and "NO_COLOR" not in os.environ
         )
+        if self.use_color:
+            just_fix_windows_console()
 
     def _write(self, label: str, message: str, color: str) -> None:
         if self.use_color:
-            label = f"{color}{label}{self._colors.reset}"
+            label = f"{color}{label}{Style.RESET_ALL}"
         print(f"{label} {message}", file=self.stream)
 
     def info(self, message: str) -> None:
-        self._write("info:", message, self._colors.blue)
+        self._write("info:", message, Fore.BLUE)
 
     def success(self, message: str) -> None:
-        self._write("ok:", message, self._colors.green)
+        self._write("ok:", message, Fore.GREEN)
 
     def warning(self, message: str) -> None:
-        self._write("warning:", message, self._colors.yellow)
+        self._write("warning:", message, Fore.YELLOW)
 
     def error(self, message: str) -> None:
-        self._write("error:", message, self._colors.red)
+        self._write("error:", message, Fore.RED)

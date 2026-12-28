@@ -22,7 +22,11 @@ setup(
     license="MIT",
     packages=["nitro_python"],
     python_requires=">=3.10",
-    install_requires=["llvmlite"],
+    install_requires=[
+        "llvmlite",
+        "colorama>=0.4.6",
+        "tomli>=2.0; python_version < '3.11'",
+    ],
     entry_points={
         "console_scripts": [
             "nitro=nitro_python.main:main",
