@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ._codegen_common import *
+from ._codegen_common import _VolatileStore
 
 
 class StatementMixin:
