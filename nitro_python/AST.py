@@ -66,6 +66,13 @@ class Call:
 
 
 @dataclass(frozen=True)
+class MetaValue:
+    name: str
+    type_argument: "TypeSpec | None" = None
+    value_argument: "Expression | None" = None
+
+
+@dataclass(frozen=True)
 class ArrayLiteral:
     elements: tuple["Expression", ...]
 
@@ -97,6 +104,7 @@ Expression = (
     | UnaryOperation
     | BinaryOperation
     | Call
+    | MetaValue
 )
 
 
@@ -252,6 +260,42 @@ class ContinueStatement:
 
 
 @dataclass(frozen=True)
+class RawEntry:
+    template: TextLiteral
+    constraint: TextLiteral
+    value: "Expression | None" = None
+
+
+@dataclass(frozen=True)
+class RawStatement:
+    entries: tuple[RawEntry, ...]
+
+
+@dataclass(frozen=True)
+class DefineMacro:
+    condition: Expression
+    body: "Block"
+
+
+@dataclass(frozen=True)
+class MessageMacro:
+    kind: str
+    message: TextLiteral
+
+
+@dataclass(frozen=True)
+class OperatorDirective:
+    operator: TOKEN_TYPE
+    left_type: TypeSpec
+    left_name: str
+    right_type: TypeSpec
+    right_name: str
+    return_type: TypeSpec
+    return_name: str
+    body: "Block"
+
+
+@dataclass(frozen=True)
 class BlockStatement:
     block: "Block"
 
@@ -277,6 +321,10 @@ Statement = (
     | LoopStatement
     | BreakStatement
     | ContinueStatement
+    | RawStatement
+    | DefineMacro
+    | MessageMacro
+    | OperatorDirective
     | BlockStatement
     | ImportDeclaration
     | ModuleDeclaration

@@ -10,6 +10,21 @@ class BackendError(Exception):
     """Raised when LLVM cannot verify or emit a module for a target."""
 
 
+def default_target_triple() -> str:
+    return llvm.get_default_triple()
+
+
+def target_data(target_triple: str | None = None):
+    llvm.initialize_all_targets()
+    triple = target_triple or default_target_triple()
+    try:
+        target = llvm.Target.from_triple(triple)
+        machine = target.create_target_machine(reloc="static")
+        return machine.target_data
+    except (RuntimeError, ValueError) as error:
+        raise BackendError(f"cannot create target {triple!r}: {error}") from error
+
+
 def verify_module(module: ir.Module) -> llvm.ModuleRef:
     try:
         parsed_module = llvm.parse_assembly(str(module))

@@ -27,6 +27,7 @@ class Arguments:
     target_triple: str | None
     output: str | None
     library_mode: bool
+    env: dict[str, str]
 
 
 class _OptimizationAction(argparse.Action):
@@ -91,6 +92,13 @@ def _argument_parser() -> argparse.ArgumentParser:
         dest="target_triple",
         metavar="TRIPLE",
         help="LLVM target triple (applies to printed IR and object output)",
+    )
+    parser.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="NAME=TYPE:VALUE",
+        help="provide a typed compile-time value for $env (repeatable)",
     )
     parser.add_argument(
         "-O",
@@ -159,6 +167,29 @@ def _parse_arguments(argv: Sequence[str] | None) -> Arguments:
         raise ValueError("--output requires --emit-object (-c)")
     if namespace.optimization_requested and not namespace.emit_object:
         raise ValueError("optimization flags require --emit-object (-c)")
+    env: dict[str, str] = {}
+    for binding in namespace.env:
+        name, separator, typed_value = binding.partition("=")
+        if not separator or not name or not typed_value:
+            raise ValueError(
+                f"invalid --env value {binding!r}; expected NAME=TYPE:VALUE"
+            )
+        quote_positions = [
+            position
+            for quote in ('"', "'")
+            if (position := typed_value.find(quote)) >= 0
+        ]
+        if quote_positions:
+            value_separator = typed_value.rfind(":", 0, min(quote_positions))
+        else:
+            value_separator = typed_value.rfind(":")
+        if value_separator <= 0 or value_separator == len(typed_value) - 1:
+            raise ValueError(
+                f"invalid --env value {binding!r}; expected NAME=TYPE:VALUE"
+            )
+        if name in env:
+            raise ValueError(f"duplicate --env value for {name!r}")
+        env[name] = typed_value
     return Arguments(
         sources=tuple(namespace.sources),
         emit_object=namespace.emit_object,
@@ -171,6 +202,7 @@ def _parse_arguments(argv: Sequence[str] | None) -> Arguments:
         target_triple=namespace.target_triple,
         output=namespace.output,
         library_mode=namespace.library_mode,
+        env=env,
     )
 
 
@@ -185,6 +217,9 @@ def _compile_sources(arguments: Arguments, terminal: Terminal) -> bool:
             programs,
             entry_name=arguments.entry_name,
             library_mode=arguments.library_mode,
+            target_triple=arguments.target_triple,
+            env=arguments.env,
+            warning_handler=terminal.warning,
         )
         if arguments.output:
             module.name = Path(arguments.output).stem

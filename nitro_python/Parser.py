@@ -11,6 +11,7 @@ from .AST import (
     BlockStatement,
     BreakStatement,
     ContinueStatement,
+    DefineMacro,
     EntryPoint,
     Identifier,
     ExposeDeclaration,
@@ -22,6 +23,8 @@ from .AST import (
     NumberLiteral,
     Program,
     ReturnStatement,
+    RawEntry,
+    RawStatement,
     EnumDeclaration,
     EnumMember,
     StructDeclaration,
@@ -31,6 +34,9 @@ from .AST import (
     Block,
     IfStatement,
     MatchStatement,
+    MessageMacro,
+    MetaValue,
+    OperatorDirective,
     ImportDeclaration,
     MemberAccess,
     ModuleDeclaration,
@@ -283,6 +289,8 @@ class Parser:
             TOKEN_TYPE.STRUCT,
             TOKEN_TYPE.UNION,
             TOKEN_TYPE.ENUM,
+            TOKEN_TYPE.NUMBER_SIGN,
+            TOKEN_TYPE.AT_SIGN,
         }
 
     def _starts_anonymous_type_declaration(self) -> bool:
@@ -329,6 +337,12 @@ class Parser:
     def _parse_statement(self):
         if self.current.type == TOKEN_TYPE.LBRACE:
             return BlockStatement(self.parse_block())
+        if self.current.type == TOKEN_TYPE.RAW:
+            return self.parse_raw_statement()
+        if self.current.type == TOKEN_TYPE.NUMBER_SIGN:
+            return self.parse_macro_statement()
+        if self.current.type == TOKEN_TYPE.AT_SIGN:
+            return self.parse_operator_directive()
         if self.current.type == TOKEN_TYPE.EXPORT:
             self.advance()
             if self.current.type == TOKEN_TYPE.MODULE:
@@ -451,6 +465,86 @@ class Parser:
         raise ParseError(
             "expected a declaration, import, module, or control-flow statement",
             self.current,
+        )
+
+    def parse_raw_statement(self) -> RawStatement:
+        self.expect(TOKEN_TYPE.RAW, "'raw'")
+        self.expect(TOKEN_TYPE.LBRACE, "'{' after 'raw'")
+        entries = []
+        while self.current.type not in {TOKEN_TYPE.RBRACE, TOKEN_TYPE.EOF}:
+            template = self.expect(TOKEN_TYPE.STRING, "an assembly template string")
+            self.expect(TOKEN_TYPE.COLON, "':' after the assembly template")
+            constraint = self.expect(TOKEN_TYPE.STRING, "an LLVM constraint string")
+            value = (
+                None
+                if self.current.type == TOKEN_TYPE.SEMICOLON
+                else self.parse_expression()
+            )
+            self.expect(TOKEN_TYPE.SEMICOLON, "';' after the raw operand")
+            entries.append(
+                RawEntry(
+                    TextLiteral(template.value or "", TOKEN_TYPE.STRING),
+                    TextLiteral(constraint.value or "", TOKEN_TYPE.STRING),
+                    value,
+                )
+            )
+        self.expect(TOKEN_TYPE.RBRACE, "'}' after raw assembly")
+        if not entries:
+            raise ParseError(
+                "a raw block must contain at least one entry", self.current
+            )
+        return RawStatement(tuple(entries))
+
+    def parse_macro_statement(self) -> DefineMacro | MessageMacro:
+        self.expect(TOKEN_TYPE.NUMBER_SIGN, "'#'")
+        name = self.expect(TOKEN_TYPE.ID, "a macro name")
+        if name.value == "define":
+            condition = self.parse_expression(allow_struct_literals=False)
+            return DefineMacro(condition, self.parse_block())
+        if name.value in {"warn", "error"}:
+            message = self.expect(TOKEN_TYPE.STRING, "a string literal message")
+            self.expect(TOKEN_TYPE.SEMICOLON, "';' after the macro message")
+            return MessageMacro(
+                name.value, TextLiteral(message.value or "", TOKEN_TYPE.STRING)
+            )
+        raise ParseError(f"unknown macro #{name.value}", name)
+
+    def parse_operator_directive(self) -> OperatorDirective:
+        self.expect(TOKEN_TYPE.AT_SIGN, "'@'")
+        name = self.expect(TOKEN_TYPE.ID, "an arithmetic directive name")
+        operators = {
+            "add": TOKEN_TYPE.PLUS,
+            "sub": TOKEN_TYPE.MINUS,
+            "mul": TOKEN_TYPE.ASTERISK,
+            "div": TOKEN_TYPE.SLASH,
+            "mod": TOKEN_TYPE.PERCENT,
+        }
+        try:
+            operator = operators[name.value or ""]
+        except KeyError as error:
+            raise ParseError(
+                f"unknown arithmetic directive @{name.value}", name
+            ) from error
+
+        left_type = self.parse_type_spec()
+        left_name = self.expect(TOKEN_TYPE.ID, "the left operand name")
+        right_type = self.parse_type_spec()
+        right_name = self.expect(TOKEN_TYPE.ID, "the right operand name")
+        return_type = self.parse_type_spec()
+        return_name = self.expect(TOKEN_TYPE.ID, "the result name")
+        if len({left_name.value, right_name.value, return_name.value}) != 3:
+            raise ParseError(
+                "directive operand and result names must be unique", return_name
+            )
+        return OperatorDirective(
+            operator,
+            left_type,
+            left_name.value or "",
+            right_type,
+            right_name.value or "",
+            return_type,
+            return_name.value or "",
+            self.parse_block(),
         )
 
     def parse_for_statement(self) -> ForStatement:
@@ -1120,6 +1214,8 @@ class Parser:
         if token.type in {TOKEN_TYPE.STRING, TOKEN_TYPE.CHARACTER}:
             self.advance()
             return TextLiteral(token.value or "", token.type)
+        if token.type == TOKEN_TYPE.DOLLAR_SIGN:
+            return self.parse_meta_value()
         if token.type == TOKEN_TYPE.ID:
             self.advance()
             return Identifier(token.value or "")
@@ -1133,3 +1229,23 @@ class Parser:
         if token.type == TOKEN_TYPE.EOF:
             raise ParseError("expected an expression", token)
         raise ParseError(f"expected an expression, got {token.value!r}", token)
+
+    def parse_meta_value(self) -> MetaValue:
+        self.expect(TOKEN_TYPE.DOLLAR_SIGN, "'$'")
+        name = self.expect(TOKEN_TYPE.ID, "a compile-time meta name")
+        if name.value in {"module", "target"}:
+            return MetaValue(name.value or "")
+        if name.value == "size":
+            self.expect(TOKEN_TYPE.LPAREN, "'(' after '$size'")
+            type_spec = self.parse_type_spec(allow_alignment=True)
+            self.expect(TOKEN_TYPE.RPAREN, "')' after the type")
+            return MetaValue("size", type_argument=type_spec)
+        if name.value in {"include", "env"}:
+            self.expect(TOKEN_TYPE.LPAREN, f"'(' after '${name.value}'")
+            value = self.expect(TOKEN_TYPE.STRING, "a string literal key or path")
+            self.expect(TOKEN_TYPE.RPAREN, "')' after the string")
+            return MetaValue(
+                name.value,
+                value_argument=TextLiteral(value.value or "", TOKEN_TYPE.STRING),
+            )
+        raise ParseError(f"unknown compile-time meta '${name.value}'", name)

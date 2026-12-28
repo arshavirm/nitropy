@@ -1,8 +1,11 @@
 import ast as python_ast
 import ctypes
+import json
 import re
+import warnings
 from dataclasses import dataclass, fields, is_dataclass, replace
 from pathlib import Path
+from typing import Callable, Mapping
 
 from llvmlite import ir
 from llvmlite.ir import instructions
@@ -20,6 +23,7 @@ from .AST import (
     Call,
     Cast,
     ContinueStatement,
+    DefineMacro,
     EntryPoint,
     ExposeDeclaration,
     Expression,
@@ -33,11 +37,15 @@ from .AST import (
     ImportDeclaration,
     LoopStatement,
     MatchStatement,
+    MessageMacro,
+    MetaValue,
+    OperatorDirective,
     MemberAccess,
     ModuleDeclaration,
     NullLiteral,
     NumberLiteral,
     Program,
+    RawStatement,
     ReturnStatement,
     Statement,
     StructDeclaration,
@@ -49,8 +57,8 @@ from .AST import (
     WhileStatement,
     UnionDeclaration,
 )
-from .Lexer import Lexer
-from .Parser import Parser
+from .Lexer import Lexer, LexerError
+from .Parser import ParseError, Parser
 from .Token import TOKEN_TYPE
 
 _INTEGER_TOKENS = {
@@ -66,6 +74,10 @@ _BASES = {
     TOKEN_TYPE.HEXADECIMAL: 16,
 }
 _MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+class NitroCompileWarning(UserWarning):
+    """A warning emitted by a Nitro compile-time macro."""
 
 
 class CodegenError(Exception):
@@ -161,8 +173,24 @@ class _VolatileStore(instructions.StoreInstr):
 
 
 class CodeGenerator:
-    def __init__(self, module_name: str = "nitro") -> None:
+    def __init__(
+        self,
+        module_name: str = "nitro",
+        target_triple: str | None = None,
+        env: Mapping[str, tuple[str, str] | str] | None = None,
+        warning_handler: Callable[[str], None] | None = None,
+    ) -> None:
         self.module = ir.Module(name=module_name)
+        self.target_triple = target_triple or Backend.default_target_triple()
+        if target_triple:
+            self.module.triple = target_triple
+        self._target_data = None
+        self._env_definitions = dict(env or {})
+        self._env_values: dict[str, tuple[TypeSpec, Expression]] = {}
+        self._warning_handler = warning_handler
+        self._handled_macro_warnings: set[int] = set()
+        self._current_module_path: tuple[str, ...] = ()
+        self._source_programs: dict[str, Program] = {}
         self.builder: ir.IRBuilder | None = None
         self.variables: dict[str, tuple[ir.Value, ir.Type, bool, TypeSpec]] = {}
         self._scopes: list[set[str]] = []
@@ -179,6 +207,284 @@ class CodeGenerator:
         self._enum_values: dict[str, tuple[ir.Constant, str]] = {}
         self._anonymous_llvm_type_index = 0
         self._diagnostic_module: str | None = None
+        self._operator_directives: dict[
+            tuple[TOKEN_TYPE, str, str], _FunctionSymbol
+        ] = {}
+
+    def _environment_binding(self, name: str) -> tuple[TypeSpec, Expression]:
+        existing = self._env_values.get(name)
+        if existing is not None:
+            return existing
+        try:
+            definition = self._env_definitions[name]
+        except KeyError as error:
+            raise CodegenError(
+                f"no compile-time environment value named {name!r}"
+            ) from error
+        if isinstance(definition, tuple):
+            if len(definition) != 2:
+                raise CodegenError(
+                    f"environment value {name!r} must contain a type and value"
+                )
+            definition = f"{definition[0]}:{definition[1]}"
+        try:
+            parser = Parser(Lexer(definition).tokenize())
+            type_spec = parser.parse_type_spec(
+                allow_qualifiers=True, allow_alignment=True
+            )
+            parser.expect(
+                TOKEN_TYPE.COLON, "':' between the environment type and value"
+            )
+            expression = parser.parse_expression()
+            if parser.current.type != TOKEN_TYPE.EOF:
+                raise CodegenError(
+                    f"invalid compile-time environment value for {name!r}"
+                )
+        except (LexerError, ParseError) as error:
+            raise CodegenError(
+                f"invalid compile-time environment value for {name!r}: {error}"
+            ) from error
+        if type_spec.name == "void" and type_spec.pointer_depth == 0:
+            raise CodegenError("a compile-time environment value cannot have type void")
+        result = (type_spec, expression)
+        self._env_values[name] = result
+        return result
+
+    def _target_layout(self):
+        if self._target_data is None:
+            try:
+                self._target_data = Backend.target_data(self.target_triple)
+            except Backend.BackendError as error:
+                raise CodegenError(str(error)) from error
+        return self._target_data
+
+    def _include_text(self, path_text: str, module_path: tuple[str, ...]) -> str:
+        program = self._source_programs.get(module_path[0]) if module_path else None
+        base = (
+            Path(program.source_path).parent
+            if program and program.source_path
+            else Path.cwd()
+        )
+        include_path = (base / path_text).resolve()
+        try:
+            return include_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise CodegenError(f"cannot include {path_text!r}: {error}") from error
+
+    def _meta_value(
+        self, expression: MetaValue, module_path: tuple[str, ...] | None = None
+    ) -> object:
+        path = module_path or self._current_module_path
+        if expression.name == "module":
+            return ".".join(path) if path else Path(self.module.name).stem
+        if expression.name == "target":
+            return self.target_triple
+        if expression.name == "size":
+            if expression.type_argument is None:
+                raise CodegenError("$size requires a type")
+            value_type = self._value_type(expression.type_argument)
+            try:
+                return value_type.get_abi_size(self._target_layout())
+            except (AttributeError, TypeError, ValueError) as error:
+                raise CodegenError(
+                    f"cannot determine the size of {self._type_name(expression.type_argument)}"
+                ) from error
+        if expression.name in {"include", "env"}:
+            if not isinstance(expression.value_argument, TextLiteral):
+                raise CodegenError(f"${expression.name} requires a string literal")
+            try:
+                key = self._decode_text(expression.value_argument).decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise CodegenError(
+                    f"${expression.name} argument must be valid UTF-8"
+                ) from error
+            if expression.name == "include":
+                return self._include_text(key, path)
+            _, value_expression = self._environment_binding(key)
+            return self._compile_time_value(value_expression, path)
+        raise CodegenError(f"unsupported compile-time meta ${expression.name}")
+
+    def _compile_time_value(
+        self, expression: Expression, module_path: tuple[str, ...]
+    ) -> object:
+        if isinstance(expression, BooleanLiteral):
+            return expression.value
+        if isinstance(expression, TextLiteral):
+            raw = self._decode_text(expression)
+            if expression.token_type == TOKEN_TYPE.CHARACTER:
+                if len(raw) != 1:
+                    raise CodegenError("a character literal must encode to one byte")
+                return raw[0]
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise CodegenError(
+                    "compile-time strings must be valid UTF-8"
+                ) from error
+        if isinstance(expression, NumberLiteral):
+            if expression.token_type == TOKEN_TYPE.FLOAT:
+                return float(expression.value)
+            value = self._integer_literal_value(expression)
+            if value is not None:
+                return value
+        if isinstance(expression, MetaValue):
+            return self._meta_value(expression, module_path)
+        if isinstance(expression, UnaryOperation):
+            value = self._compile_time_value(expression.operand, module_path)
+            if expression.operator == TOKEN_TYPE.PLUS and (
+                type(value) is int or isinstance(value, float)
+            ):
+                return value
+            if expression.operator == TOKEN_TYPE.MINUS and (
+                type(value) is int or isinstance(value, float)
+            ):
+                return -value
+            if expression.operator == TOKEN_TYPE.LOGICAL_NOT and isinstance(
+                value, bool
+            ):
+                return not value
+            if expression.operator == TOKEN_TYPE.BITWISE_NOT and type(value) is int:
+                return ~value
+        if isinstance(expression, BinaryOperation):
+            left = self._compile_time_value(expression.left, module_path)
+            right = self._compile_time_value(expression.right, module_path)
+            operator = expression.operator
+            comparisons = {
+                TOKEN_TYPE.IS_EQUAL: lambda: left == right,
+                TOKEN_TYPE.IS_NOT_EQUAL: lambda: left != right,
+                TOKEN_TYPE.LESSER_THAN: lambda: left < right,
+                TOKEN_TYPE.IS_LESSER_EQUAL: lambda: left <= right,
+                TOKEN_TYPE.GREATER_THAN: lambda: left > right,
+                TOKEN_TYPE.IS_GREATER_EQUAL: lambda: left >= right,
+            }
+            if operator in comparisons:
+                try:
+                    return comparisons[operator]()
+                except TypeError as error:
+                    raise CodegenError(
+                        "compile-time comparison operands have incompatible types"
+                    ) from error
+            if operator in {
+                TOKEN_TYPE.LOGICAL_AND,
+                TOKEN_TYPE.LOGICAL_OR,
+                TOKEN_TYPE.LOGICAL_XOR,
+            }:
+                if not isinstance(left, bool) or not isinstance(right, bool):
+                    raise CodegenError(
+                        "compile-time logical operators need bool values"
+                    )
+                if operator == TOKEN_TYPE.LOGICAL_AND:
+                    return left and right
+                if operator == TOKEN_TYPE.LOGICAL_OR:
+                    return left or right
+                return left != right
+            numeric_left = type(left) is int or isinstance(left, float)
+            numeric_right = type(right) is int or isinstance(right, float)
+            if numeric_left and numeric_right:
+                integer_operands = type(left) is int and type(right) is int
+                if (
+                    operator
+                    in {
+                        TOKEN_TYPE.BITWISE_AND,
+                        TOKEN_TYPE.BITWISE_OR,
+                        TOKEN_TYPE.BITWISE_XOR,
+                        TOKEN_TYPE.LEFT_BITSHIFT,
+                        TOKEN_TYPE.RIGHT_BITSHIFT,
+                        TOKEN_TYPE.PERCENT,
+                    }
+                    and not integer_operands
+                ):
+                    raise CodegenError(
+                        "compile-time bitwise, shift, and remainder operators need integers"
+                    )
+
+                def integer_divide(dividend: int, divisor: int) -> int:
+                    quotient = abs(dividend) // abs(divisor)
+                    return quotient * (-1 if (dividend < 0) != (divisor < 0) else 1)
+
+                operations = {
+                    TOKEN_TYPE.PLUS: lambda: left + right,
+                    TOKEN_TYPE.MINUS: lambda: left - right,
+                    TOKEN_TYPE.ASTERISK: lambda: left * right,
+                    TOKEN_TYPE.SLASH: lambda: (
+                        left / right
+                        if not integer_operands
+                        else integer_divide(left, right)
+                    ),
+                    TOKEN_TYPE.PERCENT: lambda: (
+                        left - integer_divide(left, right) * right
+                    ),
+                    TOKEN_TYPE.BITWISE_AND: lambda: left & right,
+                    TOKEN_TYPE.BITWISE_OR: lambda: left | right,
+                    TOKEN_TYPE.BITWISE_XOR: lambda: left ^ right,
+                    TOKEN_TYPE.LEFT_BITSHIFT: lambda: left << right,
+                    TOKEN_TYPE.RIGHT_BITSHIFT: lambda: left >> right,
+                }
+                operation = operations.get(operator)
+                if operation is not None:
+                    try:
+                        return operation()
+                    except (OverflowError, ValueError, ZeroDivisionError) as error:
+                        raise CodegenError(
+                            f"invalid compile-time operation: {error}"
+                        ) from error
+        raise CodegenError("expression is not a supported compile-time value")
+
+    def _define_statements(
+        self, statement: DefineMacro, module_path: tuple[str, ...]
+    ) -> tuple[Statement, ...]:
+        value = self._compile_time_value(statement.condition, module_path)
+        if not isinstance(value, bool):
+            raise CodegenError("a #define condition must evaluate to bool")
+        return statement.body.statements if value else ()
+
+    def _source_location(
+        self, node: object, module_path: tuple[str, ...]
+    ) -> tuple[str | None, int | None, int | None, str | None]:
+        program = self._source_programs.get(module_path[0]) if module_path else None
+        if (
+            program is None
+            or program.source_path is None
+            or program.source_text is None
+        ):
+            return None, None, None, None
+        positions = program.source_positions or {}
+        position = positions.get(id(node))
+        if position is None:
+            return program.source_path, None, None, None
+        line = program.source_text.count("\n", 0, position) + 1
+        line_start = program.source_text.rfind("\n", 0, position) + 1
+        column = position - line_start + 1
+        source_lines = program.source_text.splitlines()
+        source_line = source_lines[line - 1] if line <= len(source_lines) else ""
+        return program.source_path, line, column, source_line
+
+    def _macro_error(
+        self, statement: MessageMacro, module_path: tuple[str, ...], message: str
+    ) -> CodegenError:
+        location = self._source_location(statement, module_path)
+        if location[1] is None:
+            return CodegenError(message, location[0])
+        return CodegenError(message, *location)
+
+    def _handle_message_macro(
+        self, statement: MessageMacro, module_path: tuple[str, ...]
+    ) -> None:
+        message = self._decode_text(statement.message).decode("utf-8")
+        if statement.kind == "error":
+            raise self._macro_error(statement, module_path, message)
+        if id(statement) in self._handled_macro_warnings:
+            return
+        self._handled_macro_warnings.add(id(statement))
+        source_path, line, column, _ = self._source_location(statement, module_path)
+        location = source_path or ".".join(module_path)
+        if line is not None and column is not None:
+            location = f"{location}:{line}:{column}"
+        formatted = f"{location}: {message}"
+        if self._warning_handler is not None:
+            self._warning_handler(formatted)
+        else:
+            warnings.warn(formatted, NitroCompileWarning, stacklevel=2)
 
     def generate(
         self, node: Expression | Program, entry_name: str | None = None
@@ -187,6 +493,7 @@ class CodeGenerator:
             source_module_name = Path(self.module.name).stem
             return self.generate_sources({source_module_name: node}, entry_name)
 
+        self._current_module_path = (Path(self.module.name).stem,)
         result_info = self._infer_expression_type(node)
         if result_info is not None:
             result_type = result_info[0]
@@ -238,6 +545,7 @@ class CodeGenerator:
         self._aggregate_infos_by_ir_type = {}
         self._enum_values = {}
         self._anonymous_llvm_type_index = 0
+        self._operator_directives = {}
 
         for name, program in programs.items():
             if _MODULE_NAME.fullmatch(name) is None:
@@ -317,9 +625,14 @@ class CodeGenerator:
             if isinstance(symbol.declaration, ForeignDeclaration):
                 continue
             spec = symbol.spec
-            value = self._constant_initializer(
-                symbol.declaration.initializer, symbol.value_type, spec
-            )
+            previous_module = self._current_module_path
+            self._current_module_path = path[:-1]
+            try:
+                value = self._constant_initializer(
+                    symbol.declaration.initializer, symbol.value_type, spec
+                )
+            finally:
+                self._current_module_path = previous_module
             if value is not None:
                 symbol.pointer.initializer = value
                 self._static_globals.add(path)
@@ -394,6 +707,7 @@ class CodeGenerator:
 
             module_name, entry = selected
             self._diagnostic_module = module_name
+            self._current_module_path = (module_name,)
             self.variables = self._visible_variables((module_name,))
             self.functions = self._visible_functions((module_name,))
             self.generic_functions = self._visible_generic_functions((module_name,))
@@ -407,7 +721,15 @@ class CodeGenerator:
     ) -> None:
         self._module_imports.setdefault(module_path, [])
         for statement in statements:
-            if isinstance(statement, ImportDeclaration):
+            if isinstance(statement, DefineMacro):
+                self._register_module_contents(
+                    module_path, self._define_statements(statement, module_path)
+                )
+            elif isinstance(statement, MessageMacro):
+                self._handle_message_macro(statement, module_path)
+            elif isinstance(statement, OperatorDirective):
+                self._register_operator_directive(module_path, statement)
+            elif isinstance(statement, ImportDeclaration):
                 self._module_imports[module_path].append(statement)
             elif isinstance(statement, VariableDeclaration):
                 symbol_path = (*module_path, statement.name)
@@ -553,11 +875,93 @@ class CodeGenerator:
                 )
                 self._register_module_contents(child_path, statement.statements)
 
+    def _register_operator_directive(
+        self, module_path: tuple[str, ...], directive: OperatorDirective
+    ) -> None:
+        specs = (
+            directive.left_type,
+            directive.right_type,
+            directive.return_type,
+        )
+        if any(
+            spec.pointer_depth or spec.is_array or spec.is_function for spec in specs
+        ):
+            raise CodegenError(
+                "arithmetic directive types cannot be pointers, arrays, or functions"
+            )
+        if any(spec.name == "void" for spec in specs):
+            raise CodegenError("arithmetic directive types cannot be void")
+
+        primitive_names = {
+            "i8",
+            "u8",
+            "i16",
+            "u16",
+            "i32",
+            "u32",
+            "i64",
+            "u64",
+            "i128",
+            "u128",
+            "f32",
+            "f64",
+            "bool",
+            "isize",
+            "usize",
+            "void",
+        }
+        if (
+            directive.left_type.name in primitive_names
+            and directive.right_type.name in primitive_names
+        ):
+            raise CodegenError(
+                "an arithmetic directive must include at least one custom operand type"
+            )
+
+        left_name = self._type_name(directive.left_type)
+        right_name = self._type_name(directive.right_type)
+        key = (directive.operator, left_name, right_name)
+        if key in self._operator_directives:
+            raise CodegenError(
+                f"duplicate @{directive.operator.name.lower()} directive for "
+                f"{left_name} and {right_name}"
+            )
+
+        generated_name = f"__nitro_directive_{len(self._operator_directives)}"
+        result_declaration = VariableDeclaration(
+            directive.return_type, directive.return_name, None
+        )
+        body = Block(
+            (
+                result_declaration,
+                *directive.body.statements,
+                ReturnStatement(Identifier(directive.return_name)),
+            )
+        )
+        function_declaration = FunctionDeclaration(
+            directive.return_type,
+            generated_name,
+            (
+                VariableDeclaration(directive.left_type, directive.left_name, None),
+                VariableDeclaration(directive.right_type, directive.right_name, None),
+            ),
+            body,
+        )
+        self._register_module_contents(module_path, (function_declaration,))
+        symbol_path = (*module_path, generated_name)
+        self._operator_directives[key] = self._function_symbols[symbol_path]
+
     def _register_aggregate_declarations(
         self, module_path: tuple[str, ...], statements: tuple[Statement, ...]
     ) -> None:
         for statement in statements:
-            if isinstance(statement, ModuleDeclaration):
+            if isinstance(statement, DefineMacro):
+                self._register_aggregate_declarations(
+                    module_path, self._define_statements(statement, module_path)
+                )
+            elif isinstance(statement, MessageMacro):
+                self._handle_message_macro(statement, module_path)
+            elif isinstance(statement, ModuleDeclaration):
                 self._register_aggregate_declarations(
                     (*module_path, statement.name), statement.statements
                 )
@@ -822,6 +1226,7 @@ class CodeGenerator:
                 continue
             declaration = symbol.declaration
             self._diagnostic_module = symbol.path[0]
+            self._current_module_path = symbol.path[:-1]
             self.builder = ir.IRBuilder(symbol.function.append_basic_block("entry"))
             self.variables = self._visible_variables(symbol.path[:-1])
             self.functions = self._visible_functions(symbol.path[:-1])
@@ -1193,11 +1598,22 @@ class CodeGenerator:
     def _emit_module_initializers(
         self, module_path: tuple[str, ...], statements: tuple[Statement, ...]
     ) -> None:
+        previous_module = self._current_module_path
+        self._current_module_path = module_path
         self.variables = self._visible_variables(module_path)
         self.functions = self._visible_functions(module_path)
         self.generic_functions = self._visible_generic_functions(module_path)
         for statement in statements:
-            if isinstance(statement, VariableDeclaration):
+            if isinstance(statement, DefineMacro):
+                self._emit_module_initializers(
+                    module_path, self._define_statements(statement, module_path)
+                )
+                self.variables = self._visible_variables(module_path)
+                self.functions = self._visible_functions(module_path)
+                self.generic_functions = self._visible_generic_functions(module_path)
+            elif isinstance(statement, MessageMacro):
+                self._handle_message_macro(statement, module_path)
+            elif isinstance(statement, VariableDeclaration):
                 symbol_path = (*module_path, statement.name)
                 symbol = self._global_symbols[symbol_path]
                 aggregate_info = self._aggregate_info_for_spec(symbol.spec)
@@ -1244,16 +1660,28 @@ class CodeGenerator:
                 self.variables = self._visible_variables(module_path)
                 self.functions = self._visible_functions(module_path)
                 self.generic_functions = self._visible_generic_functions(module_path)
+        self._current_module_path = previous_module
 
     def _emit_runtime_statements(
         self, module_path: tuple[str, ...], statements: tuple[Statement, ...]
     ) -> None:
+        previous_module = self._current_module_path
+        self._current_module_path = module_path
         self._diagnostic_module = module_path[0]
         self.variables = self._visible_variables(module_path)
         self.functions = self._visible_functions(module_path)
         self.generic_functions = self._visible_generic_functions(module_path)
         for statement in statements:
-            if isinstance(statement, IfStatement):
+            if isinstance(statement, DefineMacro):
+                self._emit_runtime_statements(
+                    module_path, self._define_statements(statement, module_path)
+                )
+                self.variables = self._visible_variables(module_path)
+                self.functions = self._visible_functions(module_path)
+                self.generic_functions = self._visible_generic_functions(module_path)
+            elif isinstance(statement, MessageMacro):
+                self._handle_message_macro(statement, module_path)
+            elif isinstance(statement, IfStatement):
                 self._emit_if(statement)
             elif isinstance(statement, MatchStatement):
                 self._emit_match(statement)
@@ -1293,10 +1721,46 @@ class CodeGenerator:
                 ),
             ):
                 continue
+        self._current_module_path = previous_module
 
     def _constant_initializer(
         self, expression: Expression | None, value_type: ir.Type, spec: TypeSpec
     ) -> ir.Constant | None:
+        if isinstance(expression, MetaValue):
+            if expression.name == "env":
+                if expression.value_argument is None:
+                    raise CodegenError("$env requires a string key")
+                key = self._decode_text(expression.value_argument).decode("utf-8")
+                env_spec, env_expression = self._environment_binding(key)
+                if self._type_name(env_spec) != self._type_name(spec):
+                    raise CodegenError(
+                        f"$env({key!r}) has type {self._type_name(env_spec)}, "
+                        f"expected {self._type_name(spec)}"
+                    )
+                return self._constant_initializer(env_expression, value_type, spec)
+            value = self._meta_value(expression)
+            if isinstance(value, bool) and spec.name == "bool":
+                return ir.Constant(value_type, int(value))
+            if isinstance(value, int) and isinstance(value_type, ir.IntType):
+                return self._integer_constant(
+                    value,
+                    value_type,
+                    spec.name.startswith("u") or spec.name == "usize",
+                    str(value),
+                )
+            if isinstance(value, str) and isinstance(value_type, ir.PointerType):
+                return self._constant_string_pointer(value)
+            if isinstance(value, str) and isinstance(value_type, ir.ArrayType):
+                raw = value.encode("utf-8")
+                if len(raw) != value_type.count or not isinstance(
+                    value_type.element, ir.IntType
+                ):
+                    raise CodegenError("string length does not match the array length")
+                return ir.Constant(
+                    value_type,
+                    [ir.Constant(value_type.element, byte) for byte in raw],
+                )
+            return None
         if (
             isinstance(expression, Cast)
             and isinstance(value_type, ir.IntType)
@@ -1406,6 +1870,10 @@ class CodeGenerator:
             isinstance(expression, TextLiteral)
             and expression.token_type == TOKEN_TYPE.STRING
         ):
+            if isinstance(value_type, ir.PointerType) and isinstance(
+                value_type.pointee, ir.IntType
+            ):
+                return self._constant_string_pointer(self._decode_text(expression))
             if isinstance(value_type, ir.ArrayType) and isinstance(
                 value_type.element, ir.IntType
             ):
@@ -1485,6 +1953,16 @@ class CodeGenerator:
             self._emit_loop_control(statement, is_break=True)
         elif isinstance(statement, ContinueStatement):
             self._emit_loop_control(statement, is_break=False)
+        elif isinstance(statement, RawStatement):
+            self._emit_raw(statement)
+        elif isinstance(statement, DefineMacro):
+            self._emit_block(
+                Block(self._define_statements(statement, self._current_module_path))
+            )
+        elif isinstance(statement, MessageMacro):
+            self._handle_message_macro(statement, self._current_module_path)
+        elif isinstance(statement, OperatorDirective):
+            raise CodegenError("arithmetic directives are only valid at module scope")
         elif isinstance(statement, BlockStatement):
             self._emit_block(statement.block)
         elif isinstance(statement, Assignment):
@@ -1498,6 +1976,132 @@ class CodeGenerator:
                 self._emit_expression(statement.expression)
         else:
             raise CodegenError(f"unsupported statement: {type(statement).__name__}")
+
+    def _emit_raw(self, statement: RawStatement) -> None:
+        templates: list[str] = []
+        outputs: list[tuple[ir.Value, ir.Type, bool, TypeSpec, str]] = []
+        inputs: list[tuple[ir.Value, ir.Type | None, str | None]] = []
+        clobbers: list[str] = []
+        phase = 0
+
+        for entry in statement.entries:
+            try:
+                template = self._decode_text(entry.template).decode("utf-8")
+                constraint = self._decode_text(entry.constraint).decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise CodegenError(
+                    "inline assembly templates and constraints must be valid UTF-8"
+                ) from error
+            if not constraint:
+                raise CodegenError("an inline assembly constraint cannot be empty")
+            if "," in constraint:
+                raise CodegenError(
+                    "each raw entry must contain exactly one LLVM constraint"
+                )
+            if constraint.startswith("+"):
+                raise CodegenError(
+                    "LLVM inline assembly does not support '+' constraints; "
+                    "use an output and a tied numeric input constraint"
+                )
+
+            templates.append(template)
+            if constraint.startswith("~"):
+                phase = 2
+                if entry.value is not None:
+                    raise CodegenError("a clobber constraint cannot have a value")
+                clobbers.append(constraint)
+                continue
+
+            if constraint.startswith("="):
+                if phase != 0:
+                    raise CodegenError(
+                        "raw output constraints must appear before inputs and clobbers"
+                    )
+                if entry.value is None:
+                    raise CodegenError("an output constraint needs a destination")
+                if constraint.startswith("=*"):
+                    raise CodegenError(
+                        "indirect inline assembly outputs are not supported; "
+                        "use an ordinary output constraint"
+                    )
+                lvalue = self._resolve_lvalue(entry.value)
+                if lvalue is None:
+                    raise CodegenError(
+                        "an inline assembly output must target a variable, field, "
+                        "or dereferenced pointer"
+                    )
+                slot, value_type, is_volatile, spec = lvalue
+                if spec.is_const:
+                    raise CodegenError(
+                        "cannot write inline assembly output to a const value"
+                    )
+                if isinstance(value_type, (ir.ArrayType, ir.FunctionType, ir.VoidType)):
+                    raise CodegenError(
+                        f"unsupported inline assembly output type: {value_type}"
+                    )
+                outputs.append((slot, value_type, is_volatile, spec, constraint))
+                continue
+
+            if phase == 2:
+                raise CodegenError("raw input constraints must appear before clobbers")
+            phase = 1
+            if entry.value is None:
+                raise CodegenError("an input constraint needs a value")
+            expected_type = None
+            expected_name = None
+            if constraint.isdecimal():
+                output_index = int(constraint)
+                if output_index >= len(outputs):
+                    raise CodegenError(
+                        f"tied input constraint {constraint!r} has no preceding output"
+                    )
+                expected_type = outputs[output_index][1]
+                expected_name = self._type_name(outputs[output_index][3])
+            value, _ = self._emit_expression(
+                entry.value,
+                expected_type=expected_type,
+                expected_name=expected_name,
+            )
+            inputs.append((value, expected_type, constraint))
+
+        constraints = [output[4] for output in outputs]
+        constraints.extend(item[2] for item in inputs)
+        constraints.extend(clobbers)
+        output_types = [output[1] for output in outputs]
+        if not output_types:
+            return_type: ir.Type = ir.VoidType()
+        elif len(output_types) == 1:
+            return_type = output_types[0]
+        else:
+            return_type = ir.LiteralStructType(output_types)
+        function_type = ir.FunctionType(
+            return_type, [value.type for value, _, _ in inputs]
+        )
+        result = self.builder.asm(
+            function_type,
+            "\n".join(templates),
+            ",".join(constraints),
+            [value for value, _, _ in inputs],
+            side_effect=True,
+        )
+
+        if len(outputs) == 1:
+            output_values = [result]
+        elif outputs:
+            output_values = [
+                self.builder.extract_value(result, index)
+                for index in range(len(outputs))
+            ]
+        else:
+            output_values = []
+        for output, value in zip(outputs, output_values):
+            slot, _, is_volatile, spec, _ = output
+            if is_volatile:
+                self.builder._insert(
+                    _VolatileStore(self.builder.block, value, slot, spec.alignment)
+                )
+            else:
+                self.builder.store(value, slot, align=spec.alignment)
 
     def _emit_return(self, statement: ReturnStatement) -> None:
         return_spec = self._current_return_type
@@ -1804,32 +2408,41 @@ class CodeGenerator:
                 raise CodegenError(
                     f"unsupported assignment operator: {assignment.operator.value}"
                 )
-            left = self._load_variable(slot, spec)
-            right = self._emit_for_type(
-                assignment.value,
-                value_type,
-                unsigned=unsigned,
-                expected_name=self._type_name(spec),
-            )
-            if isinstance(value_type, (ir.FloatType, ir.DoubleType)):
-                operations = {
-                    TOKEN_TYPE.PLUS: self.builder.fadd,
-                    TOKEN_TYPE.MINUS: self.builder.fsub,
-                    TOKEN_TYPE.ASTERISK: self.builder.fmul,
-                    TOKEN_TYPE.SLASH: self.builder.fdiv,
-                }
-            elif isinstance(value_type, ir.IntType):
-                operations = {
-                    TOKEN_TYPE.PLUS: self.builder.add,
-                    TOKEN_TYPE.MINUS: self.builder.sub,
-                    TOKEN_TYPE.ASTERISK: self.builder.mul,
-                    TOKEN_TYPE.SLASH: (
-                        self.builder.udiv if unsigned else self.builder.sdiv
-                    ),
-                }
+            binary = BinaryOperation(target, operator, assignment.value)
+            directive = self._operator_directive_for(binary)
+            if directive is not None:
+                value, _ = self._emit_operator_directive(
+                    binary, directive, value_type, self._type_name(spec)
+                )
             else:
-                raise CodegenError("compound assignment requires a numeric variable")
-            value = operations[operator](left, right)
+                left = self._load_variable(slot, spec)
+                right = self._emit_for_type(
+                    assignment.value,
+                    value_type,
+                    unsigned=unsigned,
+                    expected_name=self._type_name(spec),
+                )
+                if isinstance(value_type, (ir.FloatType, ir.DoubleType)):
+                    operations = {
+                        TOKEN_TYPE.PLUS: self.builder.fadd,
+                        TOKEN_TYPE.MINUS: self.builder.fsub,
+                        TOKEN_TYPE.ASTERISK: self.builder.fmul,
+                        TOKEN_TYPE.SLASH: self.builder.fdiv,
+                    }
+                elif isinstance(value_type, ir.IntType):
+                    operations = {
+                        TOKEN_TYPE.PLUS: self.builder.add,
+                        TOKEN_TYPE.MINUS: self.builder.sub,
+                        TOKEN_TYPE.ASTERISK: self.builder.mul,
+                        TOKEN_TYPE.SLASH: (
+                            self.builder.udiv if unsigned else self.builder.sdiv
+                        ),
+                    }
+                else:
+                    raise CodegenError(
+                        "compound assignment requires a numeric variable or matching directive"
+                    )
+                value = operations[operator](left, right)
 
         if is_volatile:
             self.builder._insert(
@@ -2842,6 +3455,16 @@ class CodeGenerator:
             return ir.IntType(1), "bool"
         if isinstance(expression, NullLiteral):
             return ir.IntType(8).as_pointer(), None
+        if isinstance(expression, MetaValue):
+            if expression.name == "size":
+                return self._value_type(TypeSpec("usize")), "usize"
+            if expression.name == "env":
+                if expression.value_argument is None:
+                    raise CodegenError("$env requires a string key")
+                key = self._decode_text(expression.value_argument).decode("utf-8")
+                spec, _ = self._environment_binding(key)
+                return self._value_type(spec), self._type_name(spec)
+            return ir.IntType(8).as_pointer(), None
         if isinstance(expression, StructLiteral):
             info = self._aggregate_info_for_spec(
                 TypeSpec(
@@ -2910,6 +3533,11 @@ class CodeGenerator:
                 return ir.IntType(1), "bool"
             return self._infer_expression_type(expression.operand)
         if isinstance(expression, BinaryOperation):
+            directive = self._operator_directive_for(expression)
+            if directive is not None:
+                return self._value_type(directive.return_type), self._type_name(
+                    directive.return_type
+                )
             if expression.operator in {
                 TOKEN_TYPE.IS_EQUAL,
                 TOKEN_TYPE.IS_NOT_EQUAL,
@@ -2999,6 +3627,128 @@ class CodeGenerator:
         raise CodegenError(
             f"operator operands have incompatible types {left_name} and {right_name}"
         )
+
+    def _operator_directive_for(
+        self, expression: BinaryOperation
+    ) -> _FunctionSymbol | None:
+        if expression.operator not in {
+            TOKEN_TYPE.PLUS,
+            TOKEN_TYPE.MINUS,
+            TOKEN_TYPE.ASTERISK,
+            TOKEN_TYPE.SLASH,
+            TOKEN_TYPE.PERCENT,
+        }:
+            return None
+        left_info = self._infer_expression_type(expression.left)
+        right_info = self._infer_expression_type(expression.right)
+        matches = []
+        for (
+            operator,
+            left_name,
+            right_name,
+        ), directive in self._operator_directives.items():
+            if operator != expression.operator:
+                continue
+            declaration = directive.declaration
+            if not isinstance(declaration, FunctionDeclaration):
+                continue
+            left_spec = declaration.parameters[0].type_spec
+            right_spec = declaration.parameters[1].type_spec
+            if not self._directive_operand_matches(
+                expression.left, left_info, left_name, left_spec
+            ):
+                continue
+            if not self._directive_operand_matches(
+                expression.right, right_info, right_name, right_spec
+            ):
+                continue
+            matches.append(directive)
+        if len(matches) > 1:
+            raise CodegenError(
+                f"ambiguous @{expression.operator.name.lower()} directive for operands"
+            )
+        return matches[0] if matches else None
+
+    @staticmethod
+    def _directive_operand_matches(
+        expression: Expression,
+        inferred: tuple[ir.Type, str | None] | None,
+        declared_name: str,
+        declared_spec: TypeSpec,
+    ) -> bool:
+        if inferred is not None:
+            return inferred[1] == declared_name
+        if declared_spec.name not in {
+            "i8",
+            "u8",
+            "i16",
+            "u16",
+            "i32",
+            "u32",
+            "i64",
+            "u64",
+            "i128",
+            "u128",
+            "f32",
+            "f64",
+            "bool",
+            "isize",
+            "usize",
+        }:
+            return False
+        if isinstance(expression, BooleanLiteral):
+            return declared_spec.name == "bool"
+        if isinstance(expression, NumberLiteral):
+            if expression.token_type == TOKEN_TYPE.FLOAT:
+                return declared_spec.name in {"f32", "f64"}
+            return declared_spec.name != "bool"
+        if isinstance(expression, TextLiteral):
+            return expression.token_type == TOKEN_TYPE.CHARACTER
+        return (
+            isinstance(expression, UnaryOperation)
+            and expression.operator in {TOKEN_TYPE.PLUS, TOKEN_TYPE.MINUS}
+            and isinstance(expression.operand, NumberLiteral)
+            and (
+                declared_spec.name in {"f32", "f64"}
+                if expression.operand.token_type == TOKEN_TYPE.FLOAT
+                else declared_spec.name != "bool"
+            )
+        )
+
+    def _emit_operator_directive(
+        self,
+        expression: BinaryOperation,
+        directive: _FunctionSymbol,
+        expected_type: ir.Type | None,
+        expected_name: str | None,
+    ) -> tuple[ir.Value, bool]:
+        declaration = directive.declaration
+        if not isinstance(declaration, FunctionDeclaration):
+            raise CodegenError("invalid internal arithmetic directive")
+        left_spec = declaration.parameters[0].type_spec
+        right_spec = declaration.parameters[1].type_spec
+        left_value = self._emit_for_type(
+            expression.left,
+            self._value_type(left_spec),
+            unsigned=left_spec.name.startswith("u")
+            or left_spec.name in {"usize", "bool"},
+            expected_name=self._type_name(left_spec),
+        )
+        right_value = self._emit_for_type(
+            expression.right,
+            self._value_type(right_spec),
+            unsigned=right_spec.name.startswith("u")
+            or right_spec.name in {"usize", "bool"},
+            expected_name=self._type_name(right_spec),
+        )
+        result = self.builder.call(directive.function, (left_value, right_value))
+        result_name = self._type_name(directive.return_type)
+        if expected_type is not None and result.type != expected_type:
+            self._validate_value_type(
+                result_name, result.type, expected_name, expected_type
+            )
+            result = self._coerce(result, expected_type, result_name, expected_name)
+        return result, isinstance(result.type, (ir.FloatType, ir.DoubleType))
 
     def _emit_logical_binary(
         self, expression: BinaryOperation
@@ -3100,6 +3850,45 @@ class CodeGenerator:
         expected_name: str | None = None,
         expected_unsigned: bool = False,
     ) -> tuple[ir.Value, bool]:
+        if isinstance(expression, MetaValue):
+            if expression.name == "env":
+                if expression.value_argument is None:
+                    raise CodegenError("$env requires a string key")
+                key = self._decode_text(expression.value_argument).decode("utf-8")
+                spec, value_expression = self._environment_binding(key)
+                value_type = self._value_type(spec)
+                value = self._emit_for_type(
+                    value_expression,
+                    value_type,
+                    unsigned=spec.name.startswith("u")
+                    or spec.name in {"usize", "bool"},
+                    expected_name=self._type_name(spec),
+                )
+                value_name = self._type_name(spec)
+            else:
+                compile_time_value = self._meta_value(expression)
+                if isinstance(compile_time_value, str):
+                    literal = TextLiteral(
+                        json.dumps(compile_time_value, ensure_ascii=True),
+                        TOKEN_TYPE.STRING,
+                    )
+                    value, _ = self._emit_expression(literal)
+                    value_name = "u8*"
+                elif isinstance(compile_time_value, bool):
+                    value = ir.Constant(ir.IntType(1), int(compile_time_value))
+                    value_name = "bool"
+                elif isinstance(compile_time_value, int):
+                    value_type = self._value_type(TypeSpec("usize"))
+                    value = ir.Constant(value_type, compile_time_value)
+                    value_name = "usize"
+                else:
+                    raise CodegenError("unsupported compile-time meta value")
+            if expected_type is not None and value.type != expected_type:
+                self._validate_value_type(
+                    value_name, value.type, expected_name, expected_type
+                )
+                value = self._coerce(value, expected_type, value_name, expected_name)
+            return value, isinstance(value.type, (ir.FloatType, ir.DoubleType))
         if isinstance(expression, Call):
             value = self._emit_call(expression)
             if value is None:
@@ -3298,6 +4087,11 @@ class CodeGenerator:
                 return self.builder.sub(ir.Constant(value.type, 0), value), False
             raise CodegenError(f"unsupported unary operator: {expression.operator}")
         if isinstance(expression, BinaryOperation):
+            directive = self._operator_directive_for(expression)
+            if directive is not None:
+                return self._emit_operator_directive(
+                    expression, directive, expected_type, expected_name
+                )
             if expression.operator in {
                 TOKEN_TYPE.LOGICAL_AND,
                 TOKEN_TYPE.LOGICAL_OR,
@@ -3479,6 +4273,14 @@ class CodeGenerator:
 
     def _emit_string_pointer(self, literal: TextLiteral) -> ir.Value:
         raw = self._decode_text(literal)
+        global_string = self._add_string_global(raw)
+        return self.builder.gep(
+            global_string,
+            [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), 0)],
+            inbounds=True,
+        )
+
+    def _add_string_global(self, raw: bytes) -> ir.GlobalVariable:
         array_type = ir.ArrayType(ir.IntType(8), len(raw))
         name = f".nitro.str.{self._string_index}"
         self._string_index += 1
@@ -3489,8 +4291,12 @@ class CodeGenerator:
         global_string.initializer = ir.Constant(
             array_type, [ir.Constant(ir.IntType(8), byte) for byte in raw]
         )
-        return self.builder.gep(
-            global_string,
+        return global_string
+
+    def _constant_string_pointer(self, value: str | bytes) -> ir.Constant:
+        raw = value.encode("utf-8") if isinstance(value, str) else value
+        global_string = self._add_string_global(raw)
+        return global_string.gep(
             [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), 0)],
             inbounds=True,
         )
@@ -3590,21 +4396,27 @@ def generate_module(
     node: Expression | Program,
     module_name: str = "nitro",
     entry_name: str | None = None,
+    target_triple: str | None = None,
+    env: Mapping[str, tuple[str, str] | str] | None = None,
 ) -> ir.Module:
-    return CodeGenerator(module_name).generate(node, entry_name)
+    return CodeGenerator(module_name, target_triple, env).generate(node, entry_name)
 
 
 def compile_source(
-    source: str, module_name: str = "nitro", entry_name: str | None = None
+    source: str,
+    module_name: str = "nitro",
+    entry_name: str | None = None,
+    target_triple: str | None = None,
+    env: Mapping[str, tuple[str, str] | str] | None = None,
 ) -> ir.Module:
     tokens = Lexer(source).tokenize()
     node = Parser(tokens).parse()
     if isinstance(node, Program):
         source_module_name = Path(module_name).stem
-        return CodeGenerator(module_name).generate_sources(
+        return CodeGenerator(module_name, target_triple, env).generate_sources(
             {source_module_name: node}, entry_name
         )
-    return generate_module(node, module_name, entry_name)
+    return generate_module(node, module_name, entry_name, target_triple, env)
 
 
 def compile_sources(
@@ -3612,6 +4424,8 @@ def compile_sources(
     module_name: str = "nitro_program",
     entry_name: str | None = None,
     library_mode: bool = False,
+    target_triple: str | None = None,
+    env: Mapping[str, tuple[str, str] | str] | None = None,
 ) -> ir.Module:
     programs = {
         name: Parser(Lexer(source).tokenize()).parse()
@@ -3622,6 +4436,8 @@ def compile_sources(
         module_name=module_name,
         entry_name=entry_name,
         library_mode=library_mode,
+        target_triple=target_triple,
+        env=env,
     )
 
 
@@ -3630,13 +4446,19 @@ def compile_programs(
     module_name: str = "nitro_program",
     entry_name: str | None = None,
     library_mode: bool = False,
+    target_triple: str | None = None,
+    env: Mapping[str, tuple[str, str] | str] | None = None,
+    warning_handler: Callable[[str], None] | None = None,
 ) -> ir.Module:
     """Generate IR from already-parsed source modules without parsing again."""
     if any(not isinstance(program, Program) for program in programs.values()):
         raise CodegenError("each source file must contain a Nitro module program")
-    return CodeGenerator(module_name).generate_sources(
-        programs, entry_name, library_mode
-    )
+    return CodeGenerator(
+        module_name,
+        target_triple=target_triple,
+        env=env,
+        warning_handler=warning_handler,
+    ).generate_sources(programs, entry_name, library_mode)
 
 
 def verify_module(module: ir.Module):
