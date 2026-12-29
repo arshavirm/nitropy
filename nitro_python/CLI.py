@@ -402,6 +402,9 @@ def _run_project_command(argv: Sequence[str]) -> int:
             toolchain=options.toolchain,
             cc=options.cc,
             warning_handler=None if options.quiet else terminal.warning,
+            progress_handler=(
+                terminal.info if options.verbose and not options.quiet else None
+            ),
         )
         if not options.quiet:
             terminal.success(f"built {output}")

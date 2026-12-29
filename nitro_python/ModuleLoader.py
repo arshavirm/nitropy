@@ -89,13 +89,40 @@ def _parse_source(path: Path, source: str) -> Program:
     )
 
 
-def load_modules(paths: tuple[str, ...]) -> tuple[dict[str, Program], tuple[Path, ...]]:
-    """Load roots and recursively resolve sibling files named by imports."""
+def load_modules(
+    paths: tuple[str, ...], search_paths: tuple[str | Path, ...] = ()
+) -> tuple[dict[str, Program], tuple[Path, ...]]:
+    """Load roots and recursively resolve sibling or dependency modules."""
     programs: dict[str, Program] = {}
     loaded_paths: dict[str, Path] = {}
     ordered: dict[str, Program] = {}
     visiting: set[str] = set()
     roots: list[Path] = []
+    module_search_paths = tuple(Path(path).resolve() for path in search_paths)
+
+    def resolve_import(importer: Path, module_name: str) -> Path:
+        sibling = importer.parent / f"{module_name}.nitro"
+        if sibling.is_file():
+            return sibling
+        candidates: list[Path] = []
+        for search_root in module_search_paths:
+            candidate = search_root / f"{module_name}.nitro"
+            if candidate.is_file() and candidate.resolve() not in candidates:
+                candidates.append(candidate.resolve())
+        if not candidates:
+            searched = ", ".join(
+                str(path) for path in (importer.parent, *module_search_paths)
+            )
+            raise SourceLoadError(
+                f"{importer}: cannot resolve imported module {module_name!r}; "
+                f"searched: {searched}"
+            )
+        if len(candidates) > 1:
+            choices = ", ".join(str(path) for path in candidates)
+            raise SourceLoadError(
+                f"{importer}: imported module {module_name!r} is ambiguous: {choices}"
+            )
+        return candidates[0]
 
     def load(path: Path) -> None:
         if not path.is_file():
@@ -130,7 +157,7 @@ def load_modules(paths: tuple[str, ...]) -> tuple[dict[str, Program], tuple[Path
         for declaration in _source_imports(program):
             dependency_name = declaration.path[0]
             if dependency_name not in visiting:
-                load(resolved.parent / f"{dependency_name}.nitro")
+                load(resolve_import(resolved, dependency_name))
 
         visiting.remove(module_name)
         ordered[module_name] = program
