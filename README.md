@@ -1,4 +1,9 @@
+<img width="156" height="180" alt="nitro-logo" src="https://github.com/user-attachments/assets/fccca453-6043-4932-8419-3e1862ae53a4" />
+
 # Nitro
+
+[![Python build](https://github.com/arshavirm/nitropy/actions/workflows/python-build.yml/badge.svg)](https://github.com/arshavirm/nitropy/actions/workflows/python-build.yml)
+[![Upload Python Package](https://github.com/arshavirm/nitropy/actions/workflows/python-publish.yml/badge.svg)](https://github.com/arshavirm/nitropy/actions/workflows/python-publish.yml)
 
 Nitro is a C-like programming language built around explicit types and direct control over data. This repository, **nitropy**, contains a Python implementation of the Nitro compiler using [llvmlite](https://llvmlite.readthedocs.io/). It is an approachable implementation of the language and its compiler pipeline; more performance-focused implementations may follow.
 
