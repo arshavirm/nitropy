@@ -32,7 +32,7 @@ The compiler currently handles core Nitro programs, including:
 - Named `entry` blocks, selected by the compiler when compiling a program.
 - LLVM IR output and native object-file generation.
 
-Nitro is actively evolving. The compiler currently focuses on the language features above and does not link object files into standalone executables.
+Nitro is actively evolving. The Python implementation supports project builds, target toolchains, pre/post-build scripts, library packages, and cached incremental rebuilds alongside direct LLVM IR and object-file compilation.
 
 ## Requirements
 
