@@ -21,6 +21,7 @@ setup(
     author_email="mail@arshavirm.com",
     license="MIT",
     packages=["nitro_python"],
+    package_data={"nitro_python": ["toolchains/*.toml"]},
     python_requires=">=3.10",
     install_requires=[
         "llvmlite",

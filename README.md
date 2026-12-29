@@ -126,7 +126,7 @@ cd hello-nitro
 nitro build
 ```
 
-`nitro build` detects an installed C compiler driver and links the configured entry point. Select a toolchain with `nitro build --cc clang`, remove generated files with `nitro clean`, and run named commands from the project's `[commands]` table with `nitro run NAME`. The project schema and current dependency support are documented in the [project system guide](https://nitro.arshavirm.com/project-system/).
+`nitro build` selects a target-specific toolchain profile and links the configured entry point. See available profiles with `nitro toolchain list`; choose one with `nitro build --toolchain NAME`, or override the target with `--target TRIPLE`. Custom TOML profiles can live in a project `toolchains/` directory or the user's Nitro toolchain directory, so project manifests do not need compiler or linker recipes. Remove generated files with `nitro clean`, and run named commands from the project's `[commands]` table with `nitro run NAME`. The project schema and toolchain profile format are documented in the [project system guide](https://nitro.arshavirm.com/project-system/).
 
 ## Command-line options
 

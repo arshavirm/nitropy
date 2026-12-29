@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -16,9 +17,22 @@ try:
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
-from . import Codegen, ModuleLoader
+from . import Backend, Codegen, ModuleLoader
+from .toolchains import (
+    ToolchainError,
+    available_toolchains,
+    find_executable,
+    resolve_toolchain,
+)
 
 CONFIG_NAME = "nitro_build"
+
+
+def _target_architecture(target: str) -> str:
+    architecture = target.split("-", 1)[0].lower()
+    if architecture in {"arm64", "aarch64"}:
+        return "aarch64"
+    return architecture
 
 
 class ProjectError(Exception):
@@ -176,7 +190,7 @@ def create_project(name: str, parent: Path | None = None) -> Path:
         (project_root / ".build").mkdir()
         (project_root / ".gitignore").write_text(".build/\n", encoding="utf-8")
         (project_root / "nitro_build").write_text(
-            f"""[project]\nname = {json.dumps(name)}\nauthor = ""\nlicense = "MIT"\nversion = "0.1.0"\nproject_url = ""\nsource_dir = "src"\n\n[options]\nentry = "main"\nlibrary = false\noptimization = 0\n\n[toolchain]\ncc = "auto"\nlink_args = []\n\n[dependencies]\nsubprojects = []\npackages = []\n\n[commands]\n# build-docs = ["mkdocs", "build"]\n""",
+            f"""[project]\nname = {json.dumps(name)}\nauthor = ""\nlicense = "MIT"\nversion = "0.1.0"\nproject_url = ""\nsource_dir = "src"\n\n[options]\nentry = "main"\nlibrary = false\noptimization = 0\n# target = "x86_64-pc-windows-msvc"\n\n[dependencies]\nsubprojects = []\npackages = []\n\n[commands]\n# build-docs = ["mkdocs", "build"]\n""",
             encoding="utf-8",
         )
         (project_root / "src" / "main.nitro").write_text(
@@ -204,59 +218,6 @@ def clean_project(config: ProjectConfig) -> bool:
     return True
 
 
-def _find_c_toolchain(configured: str) -> str:
-    if configured != "auto":
-        candidate = shutil.which(configured)
-        if candidate is None and Path(configured).is_file():
-            candidate = str(Path(configured).resolve())
-        if candidate is None:
-            raise ProjectError(f"configured C toolchain was not found: {configured}")
-        return candidate
-
-    candidates = (
-        ("cl", "clang-cl", "gcc", "cc", "clang")
-        if os.name == "nt"
-        else ("cc", "clang", "gcc")
-    )
-    for name in candidates:
-        detected = shutil.which(name)
-        if detected:
-            return detected
-    raise ProjectError("no C toolchain found; install one or set [toolchain].cc / --cc")
-
-
-def _object_suffix(driver: str) -> str:
-    return ".obj" if Path(driver).stem.lower() in {"cl", "clang-cl"} else ".o"
-
-
-def _link_command(
-    driver: str,
-    object_path: Path,
-    output_path: Path,
-    entry: str,
-    link_args: Sequence[str],
-) -> list[str]:
-    if Path(driver).stem.lower() in {"cl", "clang-cl"}:
-        return [
-            driver,
-            "/nologo",
-            str(object_path),
-            f"/Fe:{output_path}",
-            f"/ENTRY:{entry}",
-            "/NODEFAULTLIB",
-            *link_args,
-        ]
-    return [
-        driver,
-        str(object_path),
-        "-nostdlib",
-        f"-Wl,-e,{entry}",
-        "-o",
-        str(output_path),
-        *link_args,
-    ]
-
-
 def build_project(
     config: ProjectConfig,
     *,
@@ -264,6 +225,7 @@ def build_project(
     library: bool | None = None,
     optimization: int | None = None,
     target: str | None = None,
+    toolchain: str | None = None,
     cc: str | None = None,
     warning_handler=None,
 ) -> Path:
@@ -296,6 +258,22 @@ def build_project(
     if level not in range(4):
         raise ProjectError("optimization level must be between 0 and 3")
 
+    selected_target = selected_target or Backend.default_target_triple()
+    try:
+        profile = resolve_toolchain(selected_target, toolchain, config.root)
+        compiler_name = cc or (None if config.cc == "auto" else config.cc)
+        compiler = find_executable(
+            (compiler_name,) if compiler_name else profile.compilers,
+            "Nitro IR compiler",
+        )
+        linker = (
+            None if is_library else find_executable(profile.linkers, "target linker")
+        )
+    except ToolchainError as error:
+        raise ProjectError(str(error)) from error
+    if not is_library and selected_entry is None:
+        raise ProjectError("an executable build requires [options].entry")
+
     try:
         programs, _ = ModuleLoader.load_modules(
             tuple(str(path) for path in source_files)
@@ -311,13 +289,9 @@ def build_project(
     except (ModuleLoader.SourceLoadError, Codegen.CodegenError) as error:
         raise ProjectError(str(error)) from error
 
-    configured_toolchain = cc or config.cc
-    driver = None if is_library else _find_c_toolchain(configured_toolchain)
     build_dir = config.root / ".build"
     build_dir.mkdir(parents=True, exist_ok=True)
-    object_path = (
-        build_dir / f"{config.name}{_object_suffix(driver) if driver else '.o'}"
-    ).resolve()
+    object_path = (build_dir / f"{config.name}{profile.object_suffix}").resolve()
     try:
         object_path.relative_to(build_dir.resolve())
     except ValueError as error:
@@ -328,34 +302,76 @@ def build_project(
         output_path.relative_to(build_dir.resolve())
     except ValueError as error:
         raise ProjectError("build output must stay inside .build") from error
-    if not is_library and os.name == "nt" and output_path.suffix.lower() != ".exe":
-        output_path = output_path.with_suffix(".exe")
+    if (
+        not is_library
+        and profile.executable_suffix
+        and output_path.suffix.lower() != profile.executable_suffix.lower()
+    ):
+        output_path = output_path.with_suffix(profile.executable_suffix)
     try:
-        object_path.write_bytes(
-            Codegen.compile_module(
-                module,
-                target_triple=selected_target,
-                optimization=level,
-            )
+        ir_handle = tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".ll",
+            prefix=f".{config.name}.",
+            dir=build_dir,
+            delete=False,
         )
+        ir_path = Path(ir_handle.name)
+        try:
+            with ir_handle:
+                ir_handle.write(str(module))
+            command_values = {
+                "target": selected_target,
+                "optimization": str(level),
+                "input": str(ir_path),
+                "object": str(object_path),
+                "output": str(output_path),
+                "entry": selected_entry or "",
+                "architecture": _target_architecture(selected_target),
+            }
+            compiler_process = subprocess.run(
+                [compiler, *profile.command("compile", command_values)],
+                cwd=config.root,
+                check=False,
+            )
+            if compiler_process.returncode != 0:
+                raise ProjectError(
+                    f"toolchain compiler {compiler!r} failed with exit code "
+                    f"{compiler_process.returncode}"
+                )
+            if not object_path.is_file():
+                raise ProjectError(
+                    f"toolchain compiler {compiler!r} succeeded without creating "
+                    f"the object file {object_path}"
+                )
+        finally:
+            ir_path.unlink(missing_ok=True)
         if is_library:
             return object_path
-        assert driver is not None
-        if selected_entry is None:
-            raise ProjectError("an executable build requires [options].entry")
+        assert linker is not None
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        link_values = {**command_values, "input": str(object_path)}
         process = subprocess.run(
-            _link_command(
-                driver, object_path, output_path, selected_entry, config.link_args
-            ),
+            [
+                linker,
+                *profile.command("link", link_values),
+                *config.link_args,
+            ],
             cwd=config.root,
             check=False,
         )
         if process.returncode != 0:
             raise ProjectError(
-                f"C toolchain failed with exit code {process.returncode}"
+                f"toolchain linker {linker!r} failed with exit code "
+                f"{process.returncode}"
             )
-    except (OSError, Codegen.CodegenError) as error:
+        if not output_path.is_file():
+            raise ProjectError(
+                f"toolchain linker {linker!r} succeeded without creating "
+                f"the executable {output_path}"
+            )
+    except (OSError, Codegen.CodegenError, ToolchainError) as error:
         raise ProjectError(f"build failed: {error}") from error
     return output_path
 

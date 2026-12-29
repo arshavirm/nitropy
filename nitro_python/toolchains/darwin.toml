@@ -1,0 +1,36 @@
+[toolchain]
+name = "darwin"
+targets = [
+    "x86_64-apple-darwin*",
+    "aarch64-apple-darwin*",
+    "arm64-apple-darwin*",
+]
+compiler = ["clang"]
+linker = ["ld64.lld", "ld"]
+object_suffix = ".o"
+executable_suffix = ""
+compile_args = [
+    "-x",
+    "ir",
+    "-c",
+    "-target",
+    "{target}",
+    "-Wno-override-module",
+    "-O{optimization}",
+    "{input}",
+    "-o",
+    "{object}",
+]
+link_args = [
+    "-arch",
+    "{architecture}",
+    "-platform_version",
+    "macos",
+    "11.0",
+    "11.0",
+    "-e",
+    "_{entry}",
+    "-o",
+    "{output}",
+    "{object}",
+]

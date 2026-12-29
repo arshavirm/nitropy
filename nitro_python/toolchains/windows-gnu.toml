@@ -1,0 +1,31 @@
+[toolchain]
+name = "windows-gnu"
+targets = [
+    "x86_64-w64-windows-gnu*",
+    "x86_64-pc-windows-gnu*",
+    "aarch64-w64-windows-gnu*",
+]
+compiler = ["clang"]
+linker = ["ld.lld"]
+object_suffix = ".obj"
+executable_suffix = ".exe"
+compile_args = [
+    "-x",
+    "ir",
+    "-c",
+    "-target",
+    "{target}",
+    "-Wno-override-module",
+    "-O{optimization}",
+    "{input}",
+    "-o",
+    "{object}",
+]
+link_args = [
+    "-flavor",
+    "link",
+    "-out:{output}",
+    "-entry:{entry}",
+    "-nodefaultlib",
+    "{object}",
+]

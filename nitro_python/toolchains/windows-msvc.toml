@@ -1,0 +1,31 @@
+[toolchain]
+name = "windows-msvc"
+targets = [
+    "x86_64-pc-windows-msvc*",
+    "x86_64-unknown-windows-msvc*",
+    "aarch64-pc-windows-msvc*",
+]
+compiler = ["clang"]
+linker = ["ld.lld"]
+object_suffix = ".obj"
+executable_suffix = ".exe"
+compile_args = [
+    "-x",
+    "ir",
+    "-c",
+    "-target",
+    "{target}",
+    "-Wno-override-module",
+    "-O{optimization}",
+    "{input}",
+    "-o",
+    "{object}",
+]
+link_args = [
+    "-flavor",
+    "link",
+    "-out:{output}",
+    "-entry:{entry}",
+    "-nodefaultlib",
+    "{object}",
+]
