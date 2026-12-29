@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import hashlib
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -277,6 +278,20 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _sha256_files(paths: Sequence[Path]) -> dict[str, str]:
+    """Hash independent build inputs concurrently when there is enough work."""
+    unique = tuple(dict.fromkeys(path.resolve() for path in paths))
+    if len(unique) < 8:
+        return {str(path): _sha256_file(path) for path in unique}
+
+    workers = min(32, len(unique))
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="nitro-hash"
+    ) as executor:
+        hashes = executor.map(_sha256_file, unique)
+        return {str(path): digest for path, digest in zip(unique, hashes)}
+
+
 def _digest(value: object) -> str:
     serialized = json.dumps(value, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
@@ -372,13 +387,14 @@ def _package_cache_inputs(packages, previous_state: dict) -> tuple[dict, bool]:
     }
     source_hashes: dict[str, str] = {}
     if inventory_matches:
-        for filename in previous_state.get("package_source_paths", []):
-            path = Path(filename)
-            if not path.is_file():
-                inventory_matches = False
-                source_hashes.clear()
-                break
-            source_hashes[str(path.resolve())] = _sha256_file(path)
+        previous_paths = tuple(
+            Path(filename)
+            for filename in previous_state.get("package_source_paths", [])
+        )
+        if any(not path.is_file() for path in previous_paths):
+            inventory_matches = False
+        else:
+            source_hashes = _sha256_files(previous_paths)
     return (
         {
             "inventories": {path: list(files) for path, files in inventories.items()},
@@ -486,9 +502,20 @@ def build_project(
     except PackageError as error:
         raise ProjectError(str(error)) from error
 
-    root_hashes = {str(path.resolve()): _sha256_file(path) for path in source_files}
+    compile_input_hashes = _sha256_files(
+        (
+            *source_files,
+            *(package.manifest for package in packages if package.manifest.is_file()),
+        )
+    )
+    root_hashes = {
+        str(path.resolve()): compile_input_hashes[str(path.resolve())]
+        for path in source_files
+    }
     package_manifest_hashes = {
-        str(package.manifest): _sha256_file(package.manifest)
+        str(package.manifest.resolve()): compile_input_hashes[
+            str(package.manifest.resolve())
+        ]
         for package in packages
         if package.manifest.is_file()
     }
@@ -543,10 +570,9 @@ def build_project(
                 for path in loaded_source_paths
                 if any(path.is_relative_to(package.source_root) for package in packages)
             ]
-            package_cache["source_hashes"] = {
-                str(path): _sha256_file(path)
-                for path in map(Path, package_source_paths)
-            }
+            package_cache["source_hashes"] = _sha256_files(
+                tuple(map(Path, package_source_paths))
+            )
             compile_settings["package_sources"] = package_cache["source_hashes"]
             compile_key = _digest(compile_settings)
             module = Codegen.compile_programs(
@@ -660,9 +686,9 @@ def build_project(
             for path in loaded_source_paths
             if any(path.is_relative_to(package.source_root) for package in packages)
         ]
-        package_cache["source_hashes"] = {
-            str(path): _sha256_file(path) for path in map(Path, package_source_paths)
-        }
+        package_cache["source_hashes"] = _sha256_files(
+            tuple(map(Path, package_source_paths))
+        )
     else:
         package_source_paths = previous_state.get("package_source_paths", [])
     _write_build_state(

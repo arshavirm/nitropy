@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+
 from ._codegen_common import *
 
 
@@ -496,62 +498,76 @@ class DeclarationMixin:
         return ir.FunctionType(return_type, parameter_types)
 
     def _emit_function_bodies(self) -> None:
-        while True:
-            pending = [
-                *self._function_symbols.values(),
-                *self._generic_function_variants.values(),
-            ]
-            symbol = next(
-                (
-                    item
-                    for item in pending
-                    if id(item) not in self._emitted_function_ids
-                ),
-                None,
-            )
-            if symbol is None:
-                break
-            self._emitted_function_ids.add(id(symbol))
-            if not isinstance(symbol.declaration, FunctionDeclaration):
-                continue
-            declaration = symbol.declaration
-            self._diagnostic_module = symbol.path[0]
-            self._current_module_path = symbol.path[:-1]
-            self.builder = ir.IRBuilder(symbol.function.append_basic_block("entry"))
-            self.variables = self._visible_variables(symbol.path[:-1])
-            self.functions = self._visible_functions(symbol.path[:-1])
-            self.generic_functions = self._visible_generic_functions(symbol.path[:-1])
-            self._current_return_type = symbol.return_type
-            self._scopes.append(set())
-            try:
-                for parameter, argument in zip(
-                    declaration.parameters, symbol.function.args
-                ):
-                    argument.name = parameter.name
-                    value_type = self._value_type(parameter.type_spec)
-                    slot = self.builder.alloca(value_type, name=parameter.name)
-                    self.builder.store(argument, slot)
-                    self.variables[parameter.name] = (
-                        slot,
-                        value_type,
-                        parameter.type_spec.is_volatile,
-                        parameter.type_spec,
-                    )
-                    self._scopes[-1].add(parameter.name)
-                self._emit_statements(declaration.body.statements)
-                if not self.builder.block.is_terminated:
-                    if (
-                        symbol.return_type.name == "void"
-                        and not symbol.return_type.pointer_depth
+        pending = deque()
+        pending_ids: set[int] = set()
+
+        def enqueue(symbol: _FunctionSymbol) -> None:
+            identity = id(symbol)
+            if (
+                identity not in self._emitted_function_ids
+                and identity not in pending_ids
+            ):
+                pending.append(symbol)
+                pending_ids.add(identity)
+
+        for symbol in self._function_symbols.values():
+            enqueue(symbol)
+        for symbol in self._generic_function_variants.values():
+            enqueue(symbol)
+
+        previous_queue = self._function_body_queue
+        self._function_body_queue = enqueue
+        try:
+            while pending:
+                symbol = pending.popleft()
+                pending_ids.discard(id(symbol))
+                if id(symbol) in self._emitted_function_ids:
+                    continue
+                self._emitted_function_ids.add(id(symbol))
+                if not isinstance(symbol.declaration, FunctionDeclaration):
+                    continue
+                declaration = symbol.declaration
+                self._diagnostic_module = symbol.path[0]
+                self._current_module_path = symbol.path[:-1]
+                self.builder = ir.IRBuilder(symbol.function.append_basic_block("entry"))
+                self.variables = self._visible_variables(symbol.path[:-1])
+                self.functions = self._visible_functions(symbol.path[:-1])
+                self.generic_functions = self._visible_generic_functions(
+                    symbol.path[:-1]
+                )
+                self._current_return_type = symbol.return_type
+                self._scopes.append(set())
+                try:
+                    for parameter, argument in zip(
+                        declaration.parameters, symbol.function.args
                     ):
-                        self.builder.ret_void()
-                    else:
-                        raise CodegenError(
-                            f"function {declaration.name!r} may finish without returning a value"
+                        argument.name = parameter.name
+                        value_type = self._value_type(parameter.type_spec)
+                        slot = self.builder.alloca(value_type, name=parameter.name)
+                        self.builder.store(argument, slot)
+                        self.variables[parameter.name] = (
+                            slot,
+                            value_type,
+                            parameter.type_spec.is_volatile,
+                            parameter.type_spec,
                         )
-            finally:
-                self._scopes.pop()
-        self._current_return_type = None
+                        self._scopes[-1].add(parameter.name)
+                    self._emit_statements(declaration.body.statements)
+                    if not self.builder.block.is_terminated:
+                        if (
+                            symbol.return_type.name == "void"
+                            and not symbol.return_type.pointer_depth
+                        ):
+                            self.builder.ret_void()
+                        else:
+                            raise CodegenError(
+                                f"function {declaration.name!r} may finish without returning a value"
+                            )
+                finally:
+                    self._scopes.pop()
+        finally:
+            self._function_body_queue = previous_queue
+            self._current_return_type = None
 
     def _instantiate_generic_function(
         self,
@@ -594,11 +610,16 @@ class DeclarationMixin:
             parameter_types,
         )
         self._generic_function_variants[key] = symbol
+        if self._function_body_queue is not None:
+            self._function_body_queue(symbol)
         return symbol
 
     def _visible_generic_functions(
         self, context: tuple[str, ...]
     ) -> dict[str, tuple[tuple[str, ...], FunctionDeclaration]]:
+        cached = self._visible_generic_functions_cache.get(context)
+        if cached is not None:
+            return cached
         visible: dict[str, tuple[tuple[str, ...], FunctionDeclaration]] = {}
 
         def bind(name, path, declaration):
@@ -634,6 +655,7 @@ class DeclarationMixin:
                     else:
                         qualified = target[-1] + "." + ".".join(path[len(target) :])
                     bind(qualified, path, declaration)
+        self._visible_generic_functions_cache[context] = visible
         return visible
 
     def _is_generic_function_exported(self, path: tuple[str, ...]) -> bool:
@@ -714,6 +736,9 @@ class DeclarationMixin:
     def _visible_functions(
         self, context: tuple[str, ...]
     ) -> dict[str, _FunctionSymbol]:
+        cached = self._visible_functions_cache.get(context)
+        if cached is not None:
+            return cached
         visible: dict[str, _FunctionSymbol] = {}
 
         def bind(name: str, symbol: _FunctionSymbol) -> None:
@@ -750,6 +775,7 @@ class DeclarationMixin:
                             )
                             if path == target:
                                 bind(target[-1], symbol)
+        self._visible_functions_cache[context] = visible
         return visible
 
     def _is_function_exported(self, path: tuple[str, ...]) -> bool:
@@ -808,6 +834,9 @@ class DeclarationMixin:
     def _visible_variables(
         self, context: tuple[str, ...]
     ) -> dict[str, tuple[ir.Value, ir.Type, bool, TypeSpec]]:
+        cached = self._visible_variables_cache.get(context)
+        if cached is not None:
+            return dict(cached)
         visible: dict[str, tuple[ir.Value, ir.Type, bool, TypeSpec]] = {}
         root = context[0]
 
@@ -883,4 +912,5 @@ class DeclarationMixin:
                         )
                         bind(alias, symbol)
 
-        return visible
+        self._visible_variables_cache[context] = visible
+        return dict(visible)

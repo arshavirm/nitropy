@@ -38,6 +38,17 @@ class CompilerWorkflowTests(unittest.TestCase):
         self.assertIn("mul i32 3, 5", ir_text)
         self.assertIn("add i32 2", ir_text)
 
+    def test_generic_variant_called_from_function_is_emitted(self) -> None:
+        module = self.compile_entry(
+            "func<A> A identity(A value) { return value; }\n"
+            "func i32 invoke(i32 value) { return identity<i32>(value); }\n"
+            "entry start { i32 result = invoke(4); }"
+        )
+
+        ir_text = str(module)
+        self.assertIn("call i32", ir_text)
+        self.assertEqual(ir_text.count("define internal i32"), 2)
+
     def test_volatile_declaration_emits_volatile_store(self) -> None:
         module = self.compile_entry("entry start { volatile i32 value = 7; }")
 
@@ -148,6 +159,25 @@ link_args = ["{object}", "-out:{output}", "-entry:{entry}"]
             root, log, _ = self._mock_toolchain_project(Path(directory))
             config = load_project(root)
 
+            first = build_project(config)
+            second = build_project(config)
+
+            self.assertEqual(first, second)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(), ["compile", "link"]
+            )
+
+    def test_project_parallel_source_hashing_preserves_incremental_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root, log, _ = self._mock_toolchain_project(
+                Path(directory), "parallel-hash-cache"
+            )
+            for index in range(8):
+                (root / "src" / f"extra_{index}.nitro").write_text(
+                    f"i32 value_{index} = {index};\n", encoding="utf-8"
+                )
+
+            config = load_project(root)
             first = build_project(config)
             second = build_project(config)
 

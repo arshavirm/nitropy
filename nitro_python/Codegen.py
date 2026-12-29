@@ -51,6 +51,16 @@ class CodeGenerator(
         self._enum_values: dict[str, tuple[ir.Constant, str]] = {}
         self._anonymous_llvm_type_index = 0
         self._diagnostic_module: str | None = None
+        self._visible_variables_cache: dict[
+            tuple[str, ...], dict[str, tuple[ir.Value, ir.Type, bool, TypeSpec]]
+        ] = {}
+        self._visible_functions_cache: dict[
+            tuple[str, ...], dict[str, _FunctionSymbol]
+        ] = {}
+        self._visible_generic_functions_cache: dict[
+            tuple[str, ...], dict[str, tuple[tuple[str, ...], FunctionDeclaration]]
+        ] = {}
+        self._function_body_queue: Callable[[_FunctionSymbol], None] | None = None
         self._operator_directives: dict[
             tuple[TOKEN_TYPE, str, str], _FunctionSymbol
         ] = {}
@@ -115,6 +125,10 @@ class CodeGenerator(
         self._enum_values = {}
         self._anonymous_llvm_type_index = 0
         self._operator_directives = {}
+        self._visible_variables_cache = {}
+        self._visible_functions_cache = {}
+        self._visible_generic_functions_cache = {}
+        self._function_body_queue = None
 
         for name, program in programs.items():
             if _MODULE_NAME.fullmatch(name) is None:
@@ -210,8 +224,6 @@ class CodeGenerator(
                     f"const module variable {'.'.join(path)!r} needs a constant initializer"
                 )
 
-        self._emit_function_bodies()
-
         entries = [
             (module_name, entry)
             for module_name, program in programs.items()
@@ -282,7 +294,7 @@ class CodeGenerator(
             self.generic_functions = self._visible_generic_functions((module_name,))
             self._emit_statements(entry.statements)
             self.builder.ret_void()
-            self._emit_function_bodies()
+        self._emit_function_bodies()
         return self.module
 
 
