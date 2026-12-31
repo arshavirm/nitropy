@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from ._codegen_common import *
-from ._codegen_common import _VolatileStore
+from .codegen_common import *
+from .codegen_common import VolatileStore
 
 
 class StatementMixin:
@@ -57,7 +57,7 @@ class StatementMixin:
                 )
                 if spec.is_volatile:
                     self.builder._insert(
-                        _VolatileStore(
+                        VolatileStore(
                             self.builder.block, value, symbol.pointer, spec.alignment
                         )
                     )
@@ -510,7 +510,7 @@ class StatementMixin:
             slot, _, is_volatile, spec, _ = output
             if is_volatile:
                 self.builder._insert(
-                    _VolatileStore(self.builder.block, value, slot, spec.alignment)
+                    VolatileStore(self.builder.block, value, slot, spec.alignment)
                 )
             else:
                 self.builder.store(value, slot, align=spec.alignment)
@@ -858,7 +858,7 @@ class StatementMixin:
 
         if is_volatile:
             self.builder._insert(
-                _VolatileStore(self.builder.block, value, slot, spec.alignment)
+                VolatileStore(self.builder.block, value, slot, spec.alignment)
             )
         else:
             self.builder.store(value, slot, align=spec.alignment)
@@ -1050,7 +1050,7 @@ class StatementMixin:
         )
         if spec.is_volatile:
             self.builder._insert(
-                _VolatileStore(self.builder.block, value, slot, spec.alignment)
+                VolatileStore(self.builder.block, value, slot, spec.alignment)
             )
         else:
             self.builder.store(value, slot, align=spec.alignment)
@@ -1094,14 +1094,14 @@ class StatementMixin:
                 expected_name=spec.name,
             )
             if spec.is_volatile:
-                self.builder._insert(_VolatileStore(self.builder.block, value, address))
+                self.builder._insert(VolatileStore(self.builder.block, value, address))
             else:
                 self.builder.store(value, address)
 
     def _initialize_aggregate(
         self,
         slot: ir.Value,
-        info: _AggregateInfo,
+        info: AggregateInfo,
         initializer: Expression | None,
     ) -> None:
         if initializer is None:
@@ -1193,14 +1193,14 @@ class StatementMixin:
         )
         if field.type_spec.is_volatile:
             self.builder._insert(
-                _VolatileStore(
+                VolatileStore(
                     self.builder.block, value, slot, field.type_spec.alignment
                 )
             )
         else:
             self.builder.store(value, slot, align=field.type_spec.alignment)
 
-    def _aggregate_info_for_spec(self, spec: TypeSpec) -> _AggregateInfo | None:
+    def _aggregate_info_for_spec(self, spec: TypeSpec) -> AggregateInfo | None:
         if spec.aggregate_definition is not None:
             return self._inline_aggregate_info(spec.aggregate_definition)
         info = self._aggregate_infos.get(spec.name)
@@ -1213,8 +1213,8 @@ class StatementMixin:
         return info
 
     def _instantiate_generic_aggregate(
-        self, template: _AggregateInfo, arguments: tuple[TypeSpec, ...]
-    ) -> _AggregateInfo:
+        self, template: AggregateInfo, arguments: tuple[TypeSpec, ...]
+    ) -> AggregateInfo:
         if len(arguments) != len(template.generic_parameters):
             raise CodegenError(
                 f"generic type {template.name!r} expects "
@@ -1234,7 +1234,7 @@ class StatementMixin:
         elif isinstance(definition, UnionDeclaration):
             definition = replace(definition, name=variant_name, generic_parameters=())
         llvm_type = self.module.context.get_identified_type(self._mangle(variant_path))
-        variant = _AggregateInfo(
+        variant = AggregateInfo(
             variant_name,
             template.kind,
             definition,
@@ -1246,7 +1246,7 @@ class StatementMixin:
         self._complete_aggregate(variant)
         return variant
 
-    def _aggregate_info_for_type(self, value_type: ir.Type) -> _AggregateInfo | None:
+    def _aggregate_info_for_type(self, value_type: ir.Type) -> AggregateInfo | None:
         return self._aggregate_infos_by_ir_type.get(id(value_type))
 
     def _type_key(self, spec: TypeSpec) -> str:

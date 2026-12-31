@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 
-from ._codegen_common import *
+from .codegen_common import *
 
 
 class DeclarationMixin:
@@ -47,7 +47,7 @@ class DeclarationMixin:
                 if spec.alignment is not None:
                     pointer.align = spec.alignment
                 pointer.initializer = ir.Constant(value_type, None)
-                self._global_symbols[symbol_path] = _GlobalSymbol(
+                self._global_symbols[symbol_path] = GlobalSymbol(
                     symbol_path, statement, spec, pointer, value_type
                 )
             elif isinstance(statement, ForeignDeclaration):
@@ -81,7 +81,7 @@ class DeclarationMixin:
                             self.module, signature, name=statement.name
                         )
                         self._foreign_functions[statement.name] = (signature, function)
-                    self._function_symbols[symbol_path] = _FunctionSymbol(
+                    self._function_symbols[symbol_path] = FunctionSymbol(
                         symbol_path,
                         statement,
                         function,
@@ -121,7 +121,7 @@ class DeclarationMixin:
                         spec.alignment,
                         pointer,
                     )
-                self._global_symbols[symbol_path] = _GlobalSymbol(
+                self._global_symbols[symbol_path] = GlobalSymbol(
                     symbol_path, statement, spec, pointer, value_type
                 )
             elif isinstance(statement, ExposeDeclaration):
@@ -151,7 +151,7 @@ class DeclarationMixin:
                 if statement.inlined:
                     function.attributes.add("alwaysinline")
                 function.linkage = "linkonce_odr" if statement.exported else "internal"
-                self._function_symbols[symbol_path] = _FunctionSymbol(
+                self._function_symbols[symbol_path] = FunctionSymbol(
                     symbol_path,
                     statement,
                     function,
@@ -162,7 +162,7 @@ class DeclarationMixin:
                 child_path = (*module_path, statement.name)
                 if child_path in self._module_infos:
                     raise CodegenError(f"duplicate module: {'.'.join(child_path)}")
-                self._module_infos[child_path] = _ModuleInfo(
+                self._module_infos[child_path] = ModuleInfo(
                     child_path, statement.exported
                 )
                 self._register_module_contents(child_path, statement.statements)
@@ -286,7 +286,7 @@ class DeclarationMixin:
             llvm_name = self._mangle((*module_path, name))
             llvm_type = self.module.context.get_identified_type(llvm_name)
             underlying_spec = None
-        info = _AggregateInfo(
+        info = AggregateInfo(
             name,
             kind,
             definition,
@@ -304,7 +304,7 @@ class DeclarationMixin:
     def _inline_aggregate_info(
         self,
         definition: StructDeclaration | UnionDeclaration | EnumDeclaration,
-    ) -> _AggregateInfo:
+    ) -> AggregateInfo:
         key = id(definition)
         existing = self._inline_aggregate_infos.get(key)
         if existing is not None:
@@ -324,7 +324,7 @@ class DeclarationMixin:
         else:
             llvm_type = self.module.context.get_identified_type(name)
             underlying_spec = None
-        info = _AggregateInfo(name, kind, definition, llvm_type, (), underlying_spec)
+        info = AggregateInfo(name, kind, definition, llvm_type, (), underlying_spec)
         self._inline_aggregate_infos[key] = info
         if isinstance(definition, (StructDeclaration, UnionDeclaration)):
             for nested in definition.nested_types:
@@ -332,7 +332,7 @@ class DeclarationMixin:
         self._complete_aggregate(info)
         return info
 
-    def _complete_aggregate(self, info: _AggregateInfo) -> None:
+    def _complete_aggregate(self, info: AggregateInfo) -> None:
         if info.complete:
             return
         if info.building:
@@ -501,7 +501,7 @@ class DeclarationMixin:
         pending = deque()
         pending_ids: set[int] = set()
 
-        def enqueue(symbol: _FunctionSymbol) -> None:
+        def enqueue(symbol: FunctionSymbol) -> None:
             identity = id(symbol)
             if (
                 identity not in self._emitted_function_ids
@@ -574,7 +574,7 @@ class DeclarationMixin:
         path: tuple[str, ...],
         template: FunctionDeclaration,
         arguments: tuple[TypeSpec, ...],
-    ) -> _FunctionSymbol:
+    ) -> FunctionSymbol:
         if len(arguments) != len(template.generic_parameters):
             raise CodegenError(
                 f"generic function {template.name!r} expects "
@@ -602,7 +602,7 @@ class DeclarationMixin:
         function.linkage = "linkonce_odr" if template.exported else "internal"
         if template.inlined:
             function.attributes.add("alwaysinline")
-        symbol = _FunctionSymbol(
+        symbol = FunctionSymbol(
             path,
             specialized,
             function,
@@ -725,7 +725,7 @@ class DeclarationMixin:
 
     def _load_variable(self, slot: ir.Value, spec: TypeSpec) -> ir.Value:
         if spec.is_volatile:
-            value = _VolatileLoad(self.builder.block, slot, align=spec.alignment)
+            value = VolatileLoad(self.builder.block, slot, align=spec.alignment)
             self.builder._insert(value)
             return value
         value = self.builder.load(slot, align=spec.alignment)
@@ -733,15 +733,13 @@ class DeclarationMixin:
             value.set_metadata("invariant.load", self.module.add_metadata([]))
         return value
 
-    def _visible_functions(
-        self, context: tuple[str, ...]
-    ) -> dict[str, _FunctionSymbol]:
+    def _visible_functions(self, context: tuple[str, ...]) -> dict[str, FunctionSymbol]:
         cached = self._visible_functions_cache.get(context)
         if cached is not None:
             return cached
-        visible: dict[str, _FunctionSymbol] = {}
+        visible: dict[str, FunctionSymbol] = {}
 
-        def bind(name: str, symbol: _FunctionSymbol) -> None:
+        def bind(name: str, symbol: FunctionSymbol) -> None:
             existing = visible.get(name)
             if existing is not None and existing.function is not symbol.function:
                 raise CodegenError(f"ambiguous imported or module function: {name}")
@@ -840,7 +838,7 @@ class DeclarationMixin:
         visible: dict[str, tuple[ir.Value, ir.Type, bool, TypeSpec]] = {}
         root = context[0]
 
-        def bind(name: str, symbol: _GlobalSymbol) -> None:
+        def bind(name: str, symbol: GlobalSymbol) -> None:
             value = (
                 symbol.pointer,
                 symbol.value_type,
@@ -894,7 +892,7 @@ class DeclarationMixin:
                 target_module = self._module_infos.get(target_prefix)
                 if target_module is None or not all(
                     self._module_infos.get(
-                        target_prefix[:depth], _ModuleInfo((), False)
+                        target_prefix[:depth], ModuleInfo((), False)
                     ).exported
                     for depth in range(2, len(target_prefix) + 1)
                 ):

@@ -99,8 +99,10 @@ class CodegenError(Exception):
         super().__init__(message)
 
     def __str__(self) -> str:
-        if self.source_path is None or self.line is None or self.column is None:
+        if self.source_path is None:
             return self.message
+        if self.line is None or self.column is None:
+            return f"{self.source_path}: {self.message}"
         pointer = " " * max(self.column - 1, 0) + "^"
         detail = f"{self.source_path}:{self.line}:{self.column}: {self.message}"
         if self.source_line is not None:
@@ -109,7 +111,7 @@ class CodegenError(Exception):
 
 
 @dataclass(frozen=True)
-class _GlobalSymbol:
+class GlobalSymbol:
     path: tuple[str, ...]
     declaration: VariableDeclaration | ForeignDeclaration
     spec: TypeSpec
@@ -118,13 +120,13 @@ class _GlobalSymbol:
 
 
 @dataclass(frozen=True)
-class _ModuleInfo:
+class ModuleInfo:
     path: tuple[str, ...]
     exported: bool
 
 
 @dataclass(frozen=True)
-class _FunctionSymbol:
+class FunctionSymbol:
     path: tuple[str, ...]
     declaration: FunctionDeclaration | ForeignDeclaration
     function: ir.Function
@@ -133,7 +135,7 @@ class _FunctionSymbol:
 
 
 @dataclass
-class _AggregateInfo:
+class AggregateInfo:
     name: str
     kind: str
     definition: StructDeclaration | UnionDeclaration | EnumDeclaration
@@ -147,7 +149,7 @@ class _AggregateInfo:
     generic_arguments: tuple[TypeSpec, ...] = ()
 
 
-class _VolatileLoad(instructions.LoadInstr):
+class VolatileLoad(instructions.LoadInstr):
     def descr(self, buf):
         (ptr,) = self.operands
         align = f", align {self.align}" if self.align is not None else ""
@@ -157,7 +159,7 @@ class _VolatileLoad(instructions.LoadInstr):
         )
 
 
-class _VolatileStore(instructions.StoreInstr):
+class VolatileStore(instructions.StoreInstr):
     def __init__(self, parent, value, ptr, align=None):
         super().__init__(parent, value, ptr)
         self.align = align

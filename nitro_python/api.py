@@ -1,4 +1,4 @@
-﻿"""Reusable facade for compiling Nitro source from Python."""
+"""Reusable facade for compiling Nitro source from Python."""
 
 from __future__ import annotations
 

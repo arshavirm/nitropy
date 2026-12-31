@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ._codegen_common import *
+from .codegen_common import *
 
 
 class CompileTimeMixin:

@@ -1,0 +1,29 @@
+[toolchain]
+name = "arm-none-eabi"
+targets = [
+    "arm-none-eabi*",
+    "thumbv6m-none-eabi*",
+    "thumbv7m-none-eabi*",
+    "thumbv7em-none-eabi*",
+    "thumbv7em-none-eabihf*",
+    "thumbv8m.base-none-eabi*",
+    "thumbv8m.main-none-eabi*",
+    "thumbv8m.main-none-eabihf*",
+]
+compiler = ["clang"]
+linker = ["ld.lld", "arm-none-eabi-ld"]
+object_suffix = ".o"
+executable_suffix = ".elf"
+compile_args = [
+    "-x",
+    "ir",
+    "-c",
+    "-target",
+    "{target}",
+    "-Wno-override-module",
+    "-O{optimization}",
+    "{input}",
+    "-o",
+    "{object}",
+]
+link_args = ["-e", "{entry}", "-o", "{output}", "{object}"]

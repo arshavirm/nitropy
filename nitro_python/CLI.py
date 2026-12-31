@@ -222,7 +222,9 @@ def _compile_sources(arguments: Arguments, terminal: Terminal) -> bool:
             library_mode=arguments.library_mode,
             target_triple=arguments.target_triple,
             env=arguments.env,
-            warning_handler=terminal.warning,
+            warning_handler=(
+                (lambda _message: None) if arguments.quiet else terminal.warning
+            ),
         )
         if arguments.output:
             module.name = Path(arguments.output).stem
@@ -249,10 +251,13 @@ def _compile_sources(arguments: Arguments, terminal: Terminal) -> bool:
         if error.source_path is not None:
             terminal.error(f"code generation error: {error}")
         else:
-            module_list = ", ".join(programs) or ", ".join(
-                Path(path).stem for path in arguments.sources
-            )
-            terminal.error(f"{module_list}: code generation error: {error}")
+            source_list = ", ".join(
+                str(program.source_path)
+                for program in programs.values()
+                if program.source_path
+            ) or ", ".join(str(Path(path)) for path in arguments.sources)
+            prefix = f"{source_list}: " if source_list else ""
+            terminal.error(f"{prefix}code generation error: {error}")
         return False
     except OSError as error:
         terminal.error(f"cannot write output: {error}")
@@ -401,7 +406,9 @@ def _run_project_command(argv: Sequence[str]) -> int:
             target=options.target,
             toolchain=options.toolchain,
             cc=options.cc,
-            warning_handler=None if options.quiet else terminal.warning,
+            warning_handler=(
+                (lambda _message: None) if options.quiet else terminal.warning
+            ),
             progress_handler=(
                 terminal.info if options.verbose and not options.quiet else None
             ),
@@ -424,6 +431,9 @@ def run(argv: Sequence[str] | None = None) -> int:
         "toolchain",
     }:
         return _run_project_command(actual_argv)
+    if actual_argv == ["cmake-dir"]:
+        print(Path(__file__).with_name("cmake"))
+        return 0
     try:
         arguments = _parse_arguments(actual_argv)
     except ValueError as error:

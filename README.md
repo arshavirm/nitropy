@@ -133,6 +133,30 @@ nitro build
 
 `nitro build` selects a target-specific toolchain profile and links the configured entry point. See available profiles with `nitro toolchain list`; choose one with `nitro build --toolchain NAME`, or override the target with `--target TRIPLE`. Custom TOML profiles can live in a project `toolchains/` directory or the user's Nitro toolchain directory, so project manifests do not need compiler or linker recipes. Remove generated files with `nitro clean`, and run named commands from the project's `[commands]` table with `nitro run NAME`. The project schema and toolchain profile format are documented in the [project system guide](https://nitro.arshavirm.com/project-system/).
 
+Bundled profiles cover GNU and musl Linux (including ARM, RISC-V, and Android
+targets), macOS, GNU and MSVC Windows, bare-metal ARM, WASI/WebAssembly,
+FreeBSD, NetBSD, OpenBSD, DragonFly BSD, Solaris, and Haiku. Profiles provide
+the LLVM compiler and linker command templates; platform SDKs and runtime
+libraries still need to be installed separately when a target requires them.
+
+## CMake integration
+
+The Python package installs a CMake package configuration. Add the directory
+reported by `nitro cmake-dir` to `CMAKE_PREFIX_PATH`, then use `find_package`:
+
+```cmake
+find_package(Nitro CONFIG REQUIRED)
+
+nitro_add_library(nitro_core
+    SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/core.nitro)
+target_link_libraries(my_c_app PRIVATE nitro_core)
+```
+
+`nitro_add_library` emits a static library object that can be linked with C or
+C++ targets. To build a standalone Nitro entry point, use
+`nitro_add_executable(app ENTRY main SOURCES src/main.nitro)`. Pass
+`TARGET_TRIPLE` when the CMake toolchain target differs from the host target.
+
 ## Command-line options
 
 ```text

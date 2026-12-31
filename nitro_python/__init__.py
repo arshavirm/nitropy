@@ -1,4 +1,4 @@
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 __author__ = "Arshavir Mirzakhani"
 
 from .api import Compiler, CompilerOptions

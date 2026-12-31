@@ -1,0 +1,20 @@
+[toolchain]
+name = "wasi"
+targets = ["wasm32-wasi*", "wasm32-unknown-wasi*"]
+compiler = ["clang"]
+linker = ["wasm-ld", "ld.lld"]
+object_suffix = ".o"
+executable_suffix = ".wasm"
+compile_args = [
+    "-x",
+    "ir",
+    "-c",
+    "-target",
+    "{target}",
+    "-Wno-override-module",
+    "-O{optimization}",
+    "{input}",
+    "-o",
+    "{object}",
+]
+link_args = ["--entry={entry}", "-o", "{output}", "{object}"]

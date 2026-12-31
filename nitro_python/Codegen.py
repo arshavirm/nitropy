@@ -7,7 +7,7 @@ from typing import Callable, Mapping
 from llvmlite import ir
 
 from . import Backend
-from ._codegen_common import *
+from .codegen_common import *
 from .compiletime_codegen import CompileTimeMixin
 from .declaration_codegen import DeclarationMixin
 from .expression_codegen import ExpressionMixin
@@ -40,14 +40,14 @@ class CodeGenerator(
         self._scopes: list[set[str]] = []
         self._string_index = 0
         self._loop_targets: list[tuple[ir.Block, ir.Block]] = []
-        self.functions: dict[str, _FunctionSymbol] = {}
+        self.functions: dict[str, FunctionSymbol] = {}
         self.generic_functions: dict[
             str, tuple[tuple[str, ...], FunctionDeclaration]
         ] = {}
         self._current_return_type: TypeSpec | None = None
-        self._aggregate_infos: dict[str, _AggregateInfo] = {}
-        self._inline_aggregate_infos: dict[int, _AggregateInfo] = {}
-        self._aggregate_infos_by_ir_type: dict[int, _AggregateInfo] = {}
+        self._aggregate_infos: dict[str, AggregateInfo] = {}
+        self._inline_aggregate_infos: dict[int, AggregateInfo] = {}
+        self._aggregate_infos_by_ir_type: dict[int, AggregateInfo] = {}
         self._enum_values: dict[str, tuple[ir.Constant, str]] = {}
         self._anonymous_llvm_type_index = 0
         self._diagnostic_module: str | None = None
@@ -55,15 +55,15 @@ class CodeGenerator(
             tuple[str, ...], dict[str, tuple[ir.Value, ir.Type, bool, TypeSpec]]
         ] = {}
         self._visible_functions_cache: dict[
-            tuple[str, ...], dict[str, _FunctionSymbol]
+            tuple[str, ...], dict[str, FunctionSymbol]
         ] = {}
         self._visible_generic_functions_cache: dict[
             tuple[str, ...], dict[str, tuple[tuple[str, ...], FunctionDeclaration]]
         ] = {}
-        self._function_body_queue: Callable[[_FunctionSymbol], None] | None = None
-        self._operator_directives: dict[
-            tuple[TOKEN_TYPE, str, str], _FunctionSymbol
-        ] = {}
+        self._function_body_queue: Callable[[FunctionSymbol], None] | None = None
+        self._operator_directives: dict[tuple[TOKEN_TYPE, str, str], FunctionSymbol] = (
+            {}
+        )
 
     def generate(
         self, node: Expression | Program, entry_name: str | None = None
@@ -98,17 +98,17 @@ class CodeGenerator(
     ) -> ir.Module:
         """Compile a dependency set of file modules into one LLVM module."""
         self._source_programs = programs
-        self._global_symbols: dict[tuple[str, ...], _GlobalSymbol] = {}
-        self._module_infos: dict[tuple[str, ...], _ModuleInfo] = {}
+        self._global_symbols: dict[tuple[str, ...], GlobalSymbol] = {}
+        self._module_infos: dict[tuple[str, ...], ModuleInfo] = {}
         self._module_imports: dict[tuple[str, ...], list[ImportDeclaration]] = {}
         self._static_globals: set[tuple[str, ...]] = set()
-        self._function_symbols: dict[tuple[str, ...], _FunctionSymbol] = {}
+        self._function_symbols: dict[tuple[str, ...], FunctionSymbol] = {}
         self.generic_functions = {}
         self._generic_function_templates: dict[tuple[str, ...], FunctionDeclaration] = (
             {}
         )
         self._generic_function_variants: dict[
-            tuple[tuple[str, ...], tuple[TypeSpec, ...]], _FunctionSymbol
+            tuple[tuple[str, ...], tuple[TypeSpec, ...]], FunctionSymbol
         ] = {}
         self._emitted_function_ids: set[int] = set()
         self._foreign_functions: dict[str, tuple[ir.FunctionType, ir.Function]] = {}
@@ -118,7 +118,7 @@ class CodeGenerator(
         ] = {}
         self._aggregate_infos = {}
         self._generic_aggregate_variants: dict[
-            tuple[tuple[str, ...], tuple[TypeSpec, ...]], _AggregateInfo
+            tuple[tuple[str, ...], tuple[TypeSpec, ...]], AggregateInfo
         ] = {}
         self._inline_aggregate_infos = {}
         self._aggregate_infos_by_ir_type = {}
@@ -134,21 +134,31 @@ class CodeGenerator(
             if _MODULE_NAME.fullmatch(name) is None:
                 raise CodegenError(f"invalid module name: {name!r}")
             root = (name,)
-            self._module_infos[root] = _ModuleInfo(root, True)
+            self._module_infos[root] = ModuleInfo(root, True)
 
         for name, program in programs.items():
-            self._register_aggregate_declarations(
-                (name,), program.statements or program.declarations
-            )
+            try:
+                self._register_aggregate_declarations(
+                    (name,), program.statements or program.declarations
+                )
+            except CodegenError as error:
+                if error.source_path is None and program.source_path is not None:
+                    raise CodegenError(error.message, program.source_path) from error
+                raise
         for info in tuple(self._aggregate_infos.values()):
             if not info.generic_parameters:
                 self._complete_aggregate(info)
 
         for name, program in programs.items():
             root = (name,)
-            self._register_module_contents(
-                root, program.statements or program.declarations
-            )
+            try:
+                self._register_module_contents(
+                    root, program.statements or program.declarations
+                )
+            except CodegenError as error:
+                if error.source_path is None and program.source_path is not None:
+                    raise CodegenError(error.message, program.source_path) from error
+                raise
 
         self._validate_inline_recursion()
 

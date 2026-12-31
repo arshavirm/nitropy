@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ._codegen_common import *
+from .codegen_common import *
 
 
 class ExpressionMixin:
@@ -743,7 +743,7 @@ class ExpressionMixin:
 
     def _operator_directive_for(
         self, expression: BinaryOperation
-    ) -> _FunctionSymbol | None:
+    ) -> FunctionSymbol | None:
         if expression.operator not in {
             TOKEN_TYPE.PLUS,
             TOKEN_TYPE.MINUS,
@@ -831,7 +831,7 @@ class ExpressionMixin:
     def _emit_operator_directive(
         self,
         expression: BinaryOperation,
-        directive: _FunctionSymbol,
+        directive: FunctionSymbol,
         expected_type: ir.Type | None,
         expected_name: str | None,
     ) -> tuple[ir.Value, bool]:
