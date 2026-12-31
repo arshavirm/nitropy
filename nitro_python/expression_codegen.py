@@ -529,6 +529,41 @@ class ExpressionMixin:
             full_name = self._expression_name(expression)
             item = self.variables.get(full_name) if full_name is not None else None
             return item[3] if item is not None else None
+        if isinstance(expression, IndexAccess):
+            base = self._expression_spec(expression.value)
+            if base is None:
+                return None
+            if base.is_array:
+                return TypeSpec(
+                    base.name,
+                    base.pointer_depth,
+                    None,
+                    False,
+                    base.is_const,
+                    base.is_volatile,
+                    base.alignment,
+                    base.function_return,
+                    base.function_parameters,
+                    base.aggregate_definition,
+                    base.is_once,
+                    base.generic_arguments,
+                )
+            if base.pointer_depth > 0:
+                return TypeSpec(
+                    base.name,
+                    base.pointer_depth - 1,
+                    None,
+                    False,
+                    base.is_const,
+                    base.is_volatile,
+                    base.alignment,
+                    base.function_return,
+                    base.function_parameters,
+                    base.aggregate_definition,
+                    base.is_once,
+                    base.generic_arguments,
+                )
+            return None
         return None
 
     def _infer_expression_type(
@@ -596,6 +631,11 @@ class ExpressionMixin:
                     generic_arguments=expression.type_arguments,
                 )
             )
+        if isinstance(expression, IndexAccess):
+            spec = self._expression_spec(expression)
+            if spec is None:
+                raise CodegenError("indexing requires an array or pointer value")
+            return self._value_type(spec), self._type_name(spec)
         if isinstance(expression, (Identifier, MemberAccess)):
             name = self._expression_name(expression)
             enum_value = self._enum_values.get(name)
@@ -616,7 +656,7 @@ class ExpressionMixin:
                 ) from error
             return value_type, self._type_name(spec)
         if isinstance(expression, AddressOf) and isinstance(
-            expression.operand, (Identifier, MemberAccess)
+            expression.operand, (Identifier, MemberAccess, IndexAccess)
         ):
             spec = self._expression_spec(expression.operand)
             if spec is None:
@@ -1121,6 +1161,22 @@ class ExpressionMixin:
                     value, expected_type, self._type_name(spec), expected_name
                 )
             return value, isinstance(value_type, (ir.FloatType, ir.DoubleType))
+        if isinstance(expression, IndexAccess):
+            lvalue = self._resolve_lvalue(expression)
+            if lvalue is None:
+                raise CodegenError("indexing requires an array or pointer value")
+            slot, value_type, _, spec = lvalue
+            if isinstance(value_type, ir.ArrayType):
+                raise CodegenError("indexed values cannot be arrays")
+            value = self._load_variable(slot, spec)
+            if expected_type is not None:
+                self._validate_value_type(
+                    self._type_name(spec), value_type, expected_name, expected_type
+                )
+                value = self._coerce(
+                    value, expected_type, self._type_name(spec), expected_name
+                )
+            return value, isinstance(value_type, (ir.FloatType, ir.DoubleType))
         if isinstance(expression, AddressOf):
             if (
                 isinstance(expression.operand, UnaryOperation)
@@ -1137,7 +1193,9 @@ class ExpressionMixin:
                     if expected_type
                     else (pointer, False)
                 )
-            if not isinstance(expression.operand, (Identifier, MemberAccess)):
+            if not isinstance(
+                expression.operand, (Identifier, MemberAccess, IndexAccess)
+            ):
                 raise CodegenError(
                     "address-of requires a variable or dereferenced pointer"
                 )

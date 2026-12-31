@@ -14,6 +14,7 @@ from .AST import (
     DefineMacro,
     EntryPoint,
     Identifier,
+    IndexAccess,
     ExposeDeclaration,
     ForeignDeclaration,
     ForStatement,
@@ -568,7 +569,7 @@ class Parser:
 
     @staticmethod
     def _is_assignment_target(expression: Expression) -> bool:
-        return isinstance(expression, (Identifier, MemberAccess)) or (
+        return isinstance(expression, (Identifier, MemberAccess, IndexAccess)) or (
             isinstance(expression, UnaryOperation)
             and expression.operator == TOKEN_TYPE.ASTERISK
         )
@@ -1108,6 +1109,11 @@ class Parser:
                 self.advance()
                 member = self.expect(TOKEN_TYPE.ID, "a member name")
                 expression = MemberAccess(expression, member.value or "")
+            elif self.current.type == TOKEN_TYPE.LBRACKET:
+                self.advance()
+                index = self.parse_expression()
+                self.expect(TOKEN_TYPE.RBRACKET, "']'")
+                expression = IndexAccess(expression, index)
             elif self.current.type == TOKEN_TYPE.LESSER_THAN and (
                 self._generic_application_ends_with(TOKEN_TYPE.LPAREN)
                 or (

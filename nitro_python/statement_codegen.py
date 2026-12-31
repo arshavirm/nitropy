@@ -910,6 +910,61 @@ class StatementMixin:
                     pointer_name[:-pointer_depth], pointer_depth - 1
                 )
             return pointer, pointer.type.pointee, False, pointee_spec
+        if isinstance(expression, IndexAccess):
+            base_spec = self._expression_spec(expression.value)
+            if base_spec is None or (
+                not base_spec.is_array and base_spec.pointer_depth == 0
+            ):
+                raise CodegenError("indexing requires an array or pointer value")
+            index, _ = self._emit_expression(
+                expression.index, ir.IntType(64), "u64", True
+            )
+            if base_spec.is_array:
+                base = self._resolve_lvalue(expression.value)
+                if base is None:
+                    raise CodegenError("cannot index this array expression")
+                base_slot, base_type, _, _ = base
+                if not isinstance(base_type, ir.ArrayType):
+                    raise CodegenError("array indexing requires an array value")
+                element_spec = TypeSpec(
+                    base_spec.name,
+                    base_spec.pointer_depth,
+                    None,
+                    False,
+                    base_spec.is_const,
+                    base_spec.is_volatile,
+                    base_spec.alignment,
+                    base_spec.function_return,
+                    base_spec.function_parameters,
+                    base_spec.aggregate_definition,
+                    base_spec.is_once,
+                    base_spec.generic_arguments,
+                )
+                slot = self.builder.gep(
+                    base_slot,
+                    [ir.Constant(ir.IntType(32), 0), index],
+                    inbounds=True,
+                )
+                return slot, base_type.element, base_spec.is_volatile, element_spec
+            base_value, _ = self._emit_expression(expression.value)
+            if not isinstance(base_value.type, ir.PointerType):
+                raise CodegenError("pointer indexing requires a pointer value")
+            element_spec = TypeSpec(
+                base_spec.name,
+                base_spec.pointer_depth - 1,
+                None,
+                False,
+                base_spec.is_const,
+                base_spec.is_volatile,
+                base_spec.alignment,
+                base_spec.function_return,
+                base_spec.function_parameters,
+                base_spec.aggregate_definition,
+                base_spec.is_once,
+                base_spec.generic_arguments,
+            )
+            slot = self.builder.gep(base_value, [index], inbounds=True)
+            return slot, base_value.type.pointee, base_spec.is_volatile, element_spec
         if not isinstance(expression, MemberAccess):
             return None
 

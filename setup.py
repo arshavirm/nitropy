@@ -24,7 +24,7 @@ setup(
     package_data={"nitro_python": ["toolchains/*.toml", "cmake/*.cmake"]},
     python_requires=">=3.10",
     install_requires=[
-        "llvmlite",
+        "llvmlite>=0.50.0",
         "colorama>=0.4.6",
         "tomli>=2.0; python_version < '3.11'",
     ],

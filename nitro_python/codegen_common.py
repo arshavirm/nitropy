@@ -33,6 +33,7 @@ from .AST import (
     ForStatement,
     FunctionDeclaration,
     Identifier,
+    IndexAccess,
     IfStatement,
     ImportDeclaration,
     LoopStatement,

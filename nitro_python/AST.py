@@ -41,6 +41,12 @@ class MemberAccess:
 
 
 @dataclass(frozen=True)
+class IndexAccess:
+    value: "Expression"
+    index: "Expression"
+
+
+@dataclass(frozen=True)
 class StructLiteral:
     type_name: str | None
     values: tuple["Expression", ...]
@@ -97,6 +103,7 @@ Expression = (
     | NullLiteral
     | Identifier
     | MemberAccess
+    | IndexAccess
     | StructLiteral
     | AddressOf
     | Cast
