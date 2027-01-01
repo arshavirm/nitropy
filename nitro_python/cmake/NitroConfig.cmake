@@ -55,6 +55,37 @@ function(_nitro_add_target target kind)
     endif()
     if(kind STREQUAL "LIBRARY")
       list(APPEND _command --library)
+
+      # A project library must be a real CMake library target so consumers can
+      # link it.  Nitro's project builder names the object after the manifest
+      # project name and places it in .build.
+      file(READ "${_project_dir}/nitro_build" _project_manifest)
+      string(REGEX MATCH "name[ \t]*=[ \t]*\"([^\"]+)\"" _name_match
+        "${_project_manifest}")
+      if(NOT _name_match)
+        message(FATAL_ERROR
+          "${kind} ${target} PROJECT manifest must define [project].name")
+      endif()
+      set(_project_name "${CMAKE_MATCH_1}")
+      if(MSVC OR WIN32)
+        set(_project_object "${_project_dir}/.build/${_project_name}.obj")
+      else()
+        set(_project_object "${_project_dir}/.build/${_project_name}.o")
+      endif()
+      file(GLOB_RECURSE _project_sources CONFIGURE_DEPENDS
+        "${_project_dir}/*.nitro")
+      set_source_files_properties("${_project_object}"
+        PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+      add_custom_command(
+        OUTPUT "${_project_object}"
+        COMMAND ${_command}
+        DEPENDS "${_project_dir}/nitro_build" ${_project_sources} ${NITRO_DEPENDS}
+        WORKING_DIRECTORY "${_project_dir}"
+        COMMENT "Building Nitro project library ${_project_dir}"
+        VERBATIM)
+      add_library(${target} STATIC "${_project_object}")
+      set_target_properties(${target} PROPERTIES LINKER_LANGUAGE C)
+      return()
     endif()
     add_custom_target(${target} ALL
       COMMAND ${_command}
