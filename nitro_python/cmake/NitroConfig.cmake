@@ -22,9 +22,48 @@ set(Nitro_FOUND TRUE)
 
 function(_nitro_add_target target kind)
   set(options)
-  set(one_value_args ENTRY TARGET_TRIPLE OUTPUT_NAME)
+  set(one_value_args ENTRY TARGET_TRIPLE OUTPUT_NAME PROJECT PROJECT_DIR)
   set(multi_value_args SOURCES DEPENDS)
   cmake_parse_arguments(NITRO "${options}" "${one_value_args}" "${multi_value_args}" ${ARGN})
+
+  if(NITRO_PROJECT AND NITRO_PROJECT_DIR)
+    message(FATAL_ERROR "${kind} ${target} accepts only one of PROJECT or PROJECT_DIR")
+  endif()
+  if(NITRO_PROJECT_DIR)
+    set(NITRO_PROJECT "${NITRO_PROJECT_DIR}")
+  endif()
+
+  # A project already describes its complete source graph and linker setup in
+  # nitro_build.  Let Nitro own that build instead of requiring callers to
+  # enumerate every .nitro file in CMake.
+  if(NITRO_PROJECT)
+    get_filename_component(_project_dir "${NITRO_PROJECT}" ABSOLUTE
+      BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    if(NOT IS_DIRECTORY "${_project_dir}")
+      message(FATAL_ERROR "${kind} ${target} PROJECT must be a directory: ${_project_dir}")
+    endif()
+    if(NOT EXISTS "${_project_dir}/nitro_build")
+      message(FATAL_ERROR "${kind} ${target} PROJECT has no nitro_build manifest: ${_project_dir}")
+    endif()
+
+    set(_command "${NITRO_EXECUTABLE}" build)
+    if(NITRO_ENTRY)
+      list(APPEND _command --entry "${NITRO_ENTRY}")
+    endif()
+    if(NITRO_TARGET_TRIPLE)
+      list(APPEND _command --target "${NITRO_TARGET_TRIPLE}")
+    endif()
+    if(kind STREQUAL "LIBRARY")
+      list(APPEND _command --library)
+    endif()
+    add_custom_target(${target} ALL
+      COMMAND ${_command}
+      DEPENDS "${_project_dir}/nitro_build" ${NITRO_DEPENDS}
+      WORKING_DIRECTORY "${_project_dir}"
+      COMMENT "Building Nitro project ${_project_dir}"
+      VERBATIM)
+    return()
+  endif()
 
   if(NOT NITRO_SOURCES)
     message(FATAL_ERROR "${kind} ${target} requires at least one SOURCES argument")
@@ -40,31 +79,70 @@ function(_nitro_add_target target kind)
     set(_object "${CMAKE_CURRENT_BINARY_DIR}/${target}_nitro.o")
   endif()
 
-  set(_command "${NITRO_EXECUTABLE}" -c -q -o "${_object}")
-  if(kind STREQUAL "LIBRARY")
-    list(APPEND _command -l)
-  else()
-    list(APPEND _command --entry "${NITRO_ENTRY}")
-  endif()
-  if(NITRO_TARGET_TRIPLE)
-    list(APPEND _command --target "${NITRO_TARGET_TRIPLE}")
-  endif()
-  list(APPEND _command ${NITRO_SOURCES})
+  # Mark the generated file as an external object before attaching it to the
+  # target so Visual Studio generators keep it out of the compile sources.
+  set_source_files_properties("${_object}"
+    PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
 
-  add_custom_command(
-    OUTPUT "${_object}"
-    COMMAND ${_command}
-    DEPENDS ${NITRO_SOURCES} ${NITRO_DEPENDS}
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    COMMENT "Compiling Nitro sources for ${target}"
-    VERBATIM)
+  if(MSVC)
+    find_program(NITRO_IR_COMPILER NAMES clang clang.exe)
+    if(NOT NITRO_IR_COMPILER)
+      message(FATAL_ERROR
+        "MSVC Nitro targets require clang to convert LLVM IR to a COFF object; "
+        "set NITRO_IR_COMPILER to the clang executable")
+    endif()
+    set(_ir "${CMAKE_CURRENT_BINARY_DIR}/${target}_nitro.ll")
+    set(_command "${NITRO_EXECUTABLE}" -q -o "${_ir}")
+    if(kind STREQUAL "LIBRARY")
+      list(APPEND _command -l)
+    else()
+      list(APPEND _command --entry "${NITRO_ENTRY}")
+    endif()
+    if(NITRO_TARGET_TRIPLE)
+      list(APPEND _command --target "${NITRO_TARGET_TRIPLE}")
+    endif()
+    list(APPEND _command ${NITRO_SOURCES})
+    set(_compile_object_command "${NITRO_IR_COMPILER}" -x ir -c "${_ir}" -o "${_object}")
+    if(NITRO_TARGET_TRIPLE)
+      list(APPEND _compile_object_command -target "${NITRO_TARGET_TRIPLE}")
+    endif()
+  else()
+    set(_command "${NITRO_EXECUTABLE}" -c -q -o "${_object}")
+    if(kind STREQUAL "LIBRARY")
+      list(APPEND _command -l)
+    else()
+      list(APPEND _command --entry "${NITRO_ENTRY}")
+    endif()
+    if(NITRO_TARGET_TRIPLE)
+      list(APPEND _command --target "${NITRO_TARGET_TRIPLE}")
+    endif()
+    list(APPEND _command ${NITRO_SOURCES})
+  endif()
+
+  if(MSVC)
+    add_custom_command(
+      OUTPUT "${_object}"
+      COMMAND ${_command}
+      COMMAND ${_compile_object_command}
+      DEPENDS ${NITRO_SOURCES} ${NITRO_DEPENDS}
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      COMMENT "Compiling Nitro sources for ${target}"
+      VERBATIM)
+  else()
+    add_custom_command(
+      OUTPUT "${_object}"
+      COMMAND ${_command}
+      DEPENDS ${NITRO_SOURCES} ${NITRO_DEPENDS}
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      COMMENT "Compiling Nitro sources for ${target}"
+      VERBATIM)
+  endif()
 
   if(kind STREQUAL "LIBRARY")
     add_library(${target} STATIC "${_object}")
   else()
     add_executable(${target} "${_object}")
   endif()
-  set_source_files_properties("${_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
   set_target_properties(${target} PROPERTIES LINKER_LANGUAGE C)
 
   if(NITRO_OUTPUT_NAME)

@@ -85,8 +85,8 @@ def _argument_parser() -> argparse.ArgumentParser:
         "--output",
         metavar="FILE",
         help=(
-            "object output path (requires -c; default: source.o for one root, "
-            "nitro_program.o for several)"
+            "output path (native object with -c, LLVM IR otherwise; defaults to "
+            "source.o for one root or nitro_program.o for several)"
         ),
     )
     parser.add_argument(
@@ -166,8 +166,6 @@ def _parse_arguments(argv: Sequence[str] | None) -> Arguments:
         raise ValueError("--verbose and --quiet cannot be used together")
     if namespace.entry == "":
         raise ValueError("entry name cannot be empty")
-    if namespace.output and not namespace.emit_object:
-        raise ValueError("--output requires --emit-object (-c)")
     if namespace.optimization_requested and not namespace.emit_object:
         raise ValueError("optimization flags require --emit-object (-c)")
     env: dict[str, str] = {}
@@ -242,6 +240,11 @@ def _compile_sources(arguments: Arguments, terminal: Terminal) -> bool:
             )
             if not arguments.quiet:
                 terminal.success(f"wrote {object_path}")
+        elif arguments.output:
+            ir_path = Path(arguments.output)
+            ir_path.write_text(str(module), encoding="utf-8")
+            if not arguments.quiet:
+                terminal.success(f"wrote {ir_path}")
         elif not arguments.quiet:
             print(module)
     except ModuleLoader.SourceLoadError as error:

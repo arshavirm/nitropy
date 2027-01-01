@@ -156,6 +156,13 @@ target_link_libraries(my_c_app PRIVATE nitro_core)
 C++ targets. To build a standalone Nitro entry point, use
 `nitro_add_executable(app ENTRY main SOURCES src/main.nitro)`. Pass
 `TARGET_TRIPLE` when the CMake toolchain target differs from the host target.
+For an existing Nitro project, pass its directory with `PROJECT` (or
+`PROJECT_DIR`) and CMake will invoke `nitro build` using that project's
+`nitro_build` manifest:
+
+```cmake
+nitro_add_executable(app PROJECT ${CMAKE_CURRENT_SOURCE_DIR}/nitro_app)
+```
 
 ## Command-line options
 
@@ -167,7 +174,7 @@ nitro [OPTIONS] SOURCE [SOURCE ...]
 | --- | --- |
 | `--entry NAME` | Select the named `entry` block to compile. Required when any loaded module declares entries. |
 | `-c`, `--emit-object` | Write one native object file (`.o`) for the compiled module set instead of printing LLVM IR. |
-| `-o FILE`, `--output FILE` | Set the object output path; also sets the LLVM module name from the output file stem. Requires `-c`. |
+| `-o FILE`, `--output FILE` | Set the native object output path with `-c`, or write LLVM IR to the specified file without `-c`; also sets the LLVM module name from the output file stem. |
 | `-O0` through `-O3`, `-O` | Set optimization level. `-O` is equivalent to `-O2`; the default is `-O0`. |
 | `--opt-level LEVEL` | Set optimization level from 0 through 3. |
 | `--target TRIPLE` | Choose the LLVM target triple used for native object generation. |
