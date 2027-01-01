@@ -14,15 +14,21 @@ def default_target_triple() -> str:
     return llvm.get_default_triple()
 
 
-def target_data(target_triple: str | None = None):
+def _target_machine(target_triple: str | None = None, *, optimization: int = 0):
+    """Create the LLVM target machine used by backend operations."""
     llvm.initialize_all_targets()
+    llvm.initialize_all_asmprinters()
     triple = target_triple or default_target_triple()
     try:
         target = llvm.Target.from_triple(triple)
-        machine = target.create_target_machine(reloc="static")
-        return machine.target_data
+        return triple, target.create_target_machine(reloc="static", opt=optimization)
     except (RuntimeError, ValueError) as error:
         raise BackendError(f"cannot create target {triple!r}: {error}") from error
+
+
+def target_data(target_triple: str | None = None):
+    _, machine = _target_machine(target_triple)
+    return machine.target_data
 
 
 def verify_module(module: ir.Module) -> llvm.ModuleRef:
@@ -37,17 +43,14 @@ def verify_module(module: ir.Module) -> llvm.ModuleRef:
 def compile_module(
     module: ir.Module, target_triple: str | None = None, optimization: int = 0
 ) -> bytes:
-    if optimization not in range(4):
+    if (
+        not isinstance(optimization, int)
+        or isinstance(optimization, bool)
+        or not 0 <= optimization <= 3
+    ):
         raise BackendError("optimization level must be between 0 and 3")
 
-    llvm.initialize_all_targets()
-    llvm.initialize_all_asmprinters()
-    triple = target_triple or llvm.get_default_triple()
-    try:
-        target = llvm.Target.from_triple(triple)
-        target_machine = target.create_target_machine(reloc="static", opt=optimization)
-    except (RuntimeError, ValueError) as error:
-        raise BackendError(f"cannot create target {triple!r}: {error}") from error
+    triple, target_machine = _target_machine(target_triple, optimization=optimization)
 
     try:
         parsed_module = llvm.parse_assembly(str(module))

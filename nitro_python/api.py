@@ -38,9 +38,10 @@ class Compiler:
         entry_name: str | None = None,
         library_mode: bool = False,
     ) -> ir.Module:
+        effective_module_name = module_name or self.options.module_name
         return Codegen.compile_sources(
-            {module_name or self.options.module_name: source},
-            module_name=self.options.module_name,
+            {effective_module_name: source},
+            module_name=effective_module_name,
             entry_name=entry_name,
             library_mode=library_mode,
             target_triple=self.options.target_triple,
